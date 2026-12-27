@@ -1,14 +1,13 @@
+mod media;
+
 use std::collections::VecDeque;
 use std::io::{self, BufRead};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bt_audio::{AudioFormat, DecodeStats, SbcStreamDecoder, WavWriter};
-use bt_core::avdtp::codec::SbcCodecInfo;
-use bt_core::avdtp::media::parse_a2dp_sbc_packet;
 use bt_core::avdtp::{AvdtpAction, AvdtpManager};
 use bt_core::hci::codec::{decode_event, encode_command, HciCommand, HciEvent, DEFAULT_COD};
 use bt_core::hci::controller::{
@@ -20,16 +19,16 @@ use bt_core::sdp::SdpServer;
 use bt_core::types::{BdAddr, ConnHandle, DisconnectReason, LinkKey};
 use bt_store::{default_store_path, DeviceStore, StoreData, StoredDevice};
 use bt_usb::{UsbError, UsbRxPacket, UsbTransport};
+use media::{format_sbc_config, MediaPipeline};
 use tracing_subscriber::EnvFilter;
 
 const LOCAL_NAME: &str = "Syahril Mac Receiver";
 const SUPPORTED_STORE_VERSION: u32 = 1;
-const RX_POLL_TIMEOUT: Duration = Duration::from_millis(250);
+const RX_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const OPCODE_CREATE_CONNECTION: u16 = 0x0405;
 const OPCODE_AUTHENTICATION_REQUESTED: u16 = 0x0411;
 const OPCODE_SET_CONNECTION_ENCRYPTION: u16 = 0x0413;
-const MEDIA_STATS_LOG_INTERVAL: u64 = 100;
 
 /// Tracks whether the active ACL connection was initiated outbound by this host.
 #[derive(Debug, Default)]
@@ -90,276 +89,10 @@ fn handle_auth_complete_event(
     (auth_cmd, l2cap_actions)
 }
 
-fn format_sbc_config(config: SbcCodecInfo) -> String {
-    let freq = match config.frequency_mask {
-        0x08 => "16kHz",
-        0x04 => "32kHz",
-        0x02 => "44.1kHz",
-        0x01 => "48kHz",
-        _ => "unknownHz",
-    };
-    let ch = match config.channel_mode_mask {
-        0x08 => "Mono",
-        0x04 => "DualChannel",
-        0x02 => "Stereo",
-        0x01 => "JointStereo",
-        _ => "unknownCh",
-    };
-    let blocks = match config.block_len_mask {
-        0x08 => "4blk",
-        0x04 => "8blk",
-        0x02 => "12blk",
-        0x01 => "16blk",
-        _ => "unknownBlk",
-    };
-    let subbands = match config.subbands_mask {
-        0x02 => "4sb",
-        0x01 => "8sb",
-        _ => "unknownSb",
-    };
-    let alloc = match config.allocation_mask {
-        0x02 => "SNR",
-        0x01 => "Loudness",
-        _ => "unknownAlloc",
-    };
-    format!(
-        "{freq} {ch} {blocks} {subbands} {alloc} bp={}..{}",
-        config.min_bitpool, config.max_bitpool
-    )
-}
-
-fn rotated_wav_path(base: &Path, format: AudioFormat, segment_index: u32) -> PathBuf {
-    let stem = base
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("recording");
-    let ext = base
-        .extension()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("wav");
-    let filename = format!(
-        "{stem}-{}hz-{}ch-{segment_index}.{ext}",
-        format.sample_rate, format.channels
-    );
-    match base.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(filename),
-        _ => PathBuf::from(filename),
-    }
-}
-
-struct MediaRecorder {
-    decoder: SbcStreamDecoder,
-    base_wav_path: Option<PathBuf>,
-    writer: Option<WavWriter>,
-    current_format: Option<AudioFormat>,
-    segment_index: u32,
-    packets_received: u64,
-    packets_since_log: u64,
-    parse_errors: u64,
-    decode_errors: u64,
-    writer_failed: bool,
-    pcm_buf: Vec<i16>,
-}
-
-impl MediaRecorder {
-    fn new(base_wav_path: Option<PathBuf>) -> Self {
-        Self {
-            decoder: SbcStreamDecoder::new(),
-            base_wav_path,
-            writer: None,
-            current_format: None,
-            segment_index: 0,
-            packets_received: 0,
-            packets_since_log: 0,
-            parse_errors: 0,
-            decode_errors: 0,
-            writer_failed: false,
-            pcm_buf: Vec::new(),
-        }
-    }
-
-    fn set_wav_path(&mut self, path: Option<PathBuf>) {
-        self.finalize_writer();
-        self.base_wav_path = path;
-        self.current_format = None;
-        self.segment_index = 0;
-        self.writer_failed = false;
-    }
-
-    fn active_wav_path(&self) -> Option<&Path> {
-        self.writer
-            .as_ref()
-            .map(WavWriter::path)
-            .or(self.base_wav_path.as_deref())
-    }
-
-    fn stats(&self) -> DecodeStats {
-        self.decoder.stats()
-    }
-
-    fn ensure_writer(&mut self, format: AudioFormat) {
-        if self.base_wav_path.is_none() {
-            return;
-        }
-        if self.current_format == Some(format) && (self.writer.is_some() || self.writer_failed) {
-            return;
-        }
-        if self.current_format != Some(format) {
-            self.finalize_writer();
-            self.writer_failed = false;
-            self.current_format = Some(format);
-        }
-        if self.writer_failed || self.writer.is_some() {
-            return;
-        }
-
-        let Some(base) = self.base_wav_path.as_deref() else {
-            return;
-        };
-        let target_path = if self.segment_index == 0 {
-            base.to_path_buf()
-        } else {
-            rotated_wav_path(base, format, self.segment_index)
-        };
-        self.segment_index = self.segment_index.saturating_add(1);
-
-        match WavWriter::create(&target_path, format) {
-            Ok(writer) => {
-                tracing::info!(
-                    path = %writer.path().display(),
-                    sample_rate = format.sample_rate,
-                    channels = format.channels,
-                    "opened WAV recording file"
-                );
-                self.writer = Some(writer);
-            }
-            Err(err) => {
-                tracing::error!(
-                    error = %err,
-                    path = %target_path.display(),
-                    "failed to create WAV recording file"
-                );
-                self.writer_failed = true;
-            }
-        }
-    }
-
-    fn finalize_writer(&mut self) {
-        if let Some(writer) = self.writer.take() {
-            let path = writer.path().to_path_buf();
-            let format = writer.format();
-            match writer.finalize() {
-                Ok(samples) => {
-                    tracing::info!(
-                        path = %path.display(),
-                        sample_rate = format.sample_rate,
-                        channels = format.channels,
-                        samples,
-                        "finalized WAV recording file"
-                    );
-                }
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        path = %path.display(),
-                        "failed to finalize WAV recording file"
-                    );
-                }
-            }
-        }
-    }
-
-    fn on_media_packet(&mut self, payload: &[u8]) {
-        self.packets_received = self.packets_received.saturating_add(1);
-        self.packets_since_log = self.packets_since_log.saturating_add(1);
-
-        let packet = match parse_a2dp_sbc_packet(payload) {
-            Ok(packet) => packet,
-            Err(err) => {
-                self.parse_errors = self.parse_errors.saturating_add(1);
-                self.decoder.record_drop(1);
-                tracing::warn!(error = %err, len = payload.len(), "failed to parse RTP/SBC media packet");
-                self.maybe_log_stats();
-                return;
-            }
-        };
-
-        for frame in packet.frames {
-            self.pcm_buf.clear();
-            match self.decoder.decode_frame(frame, &mut self.pcm_buf) {
-                Ok(format) => {
-                    if self.base_wav_path.is_some() {
-                        self.ensure_writer(format);
-                        if let Some(writer) = self.writer.as_mut() {
-                            if let Err(err) = writer.write_samples(&self.pcm_buf) {
-                                let path = writer.path().to_path_buf();
-                                tracing::error!(
-                                    error = %err,
-                                    path = %path.display(),
-                                    "failed to write PCM samples to WAV; closing file"
-                                );
-                                self.finalize_writer();
-                                self.writer_failed = true;
-                            }
-                        }
-                    } else {
-                        self.current_format = Some(format);
-                    }
-                }
-                Err(err) => {
-                    self.decode_errors = self.decode_errors.saturating_add(1);
-                    tracing::warn!(error = %err, len = frame.len(), "failed to decode SBC frame");
-                }
-            }
-        }
-
-        self.maybe_log_stats();
-    }
-
-    fn maybe_log_stats(&mut self) {
-        if self.packets_since_log >= MEDIA_STATS_LOG_INTERVAL {
-            self.packets_since_log = 0;
-            let stats = self.decoder.stats();
-            let format = match self.current_format {
-                Some(fmt) => format!("{}Hz/{}ch", fmt.sample_rate, fmt.channels),
-                None => "none".to_owned(),
-            };
-            let wav_path = self
-                .active_wav_path()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "none".to_owned());
-            tracing::info!(
-                packets = self.packets_received,
-                frames_decoded = stats.frames_decoded,
-                frames_dropped = stats.frames_dropped,
-                samples_produced = stats.samples_produced,
-                parse_errors = self.parse_errors,
-                decode_errors = self.decode_errors,
-                format = %format,
-                wav_path = %wav_path,
-                "AVDTP media stats"
-            );
-        }
-    }
-
-    fn on_stream_stopped(&mut self) {
-        self.decoder.reset();
-        self.finalize_writer();
-        self.current_format = None;
-        self.packets_since_log = 0;
-        self.writer_failed = false;
-    }
-
-    fn finish(&mut self) {
-        self.on_stream_stopped();
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CliArgs {
     wav_path: Option<PathBuf>,
+    no_audio: bool,
 }
 
 fn parse_args<I, S>(args: I) -> Result<CliArgs, String>
@@ -369,6 +102,7 @@ where
 {
     let mut iter = args.into_iter().map(Into::into);
     let mut wav_path = None;
+    let mut no_audio = false;
 
     while let Some(arg) = iter.next() {
         if arg == "--wav" {
@@ -390,14 +124,16 @@ where
                 return Err("--wav specified more than once".to_owned());
             }
             wav_path = Some(PathBuf::from(path));
+        } else if arg == "--no-audio" {
+            no_audio = true;
         } else {
             return Err(format!(
-                "unknown argument: `{arg}` (supported: --wav <path>)"
+                "unknown argument: `{arg}` (supported: --wav <path>, --no-audio)"
             ));
         }
     }
 
-    Ok(CliArgs { wav_path })
+    Ok(CliArgs { wav_path, no_audio })
 }
 
 /// Tracks in-flight link authentication/encryption so `L2capAction::RequestEncryption`
@@ -540,6 +276,8 @@ enum CliCommand {
     Forget(Option<BdAddr>),
     WavStart(PathBuf),
     WavStop,
+    AudioOn,
+    AudioOff,
     Status,
     Help,
     Quit,
@@ -590,11 +328,16 @@ fn parse_cli_command(line: &str) -> Result<Option<CliCommand>, String> {
             Some(s) if s.eq_ignore_ascii_case("stop") => Ok(Some(CliCommand::WavStop)),
             Some(path) => Ok(Some(CliCommand::WavStart(PathBuf::from(path)))),
         },
+        "audio" => match arg {
+            Some(s) if s.eq_ignore_ascii_case("on") => Ok(Some(CliCommand::AudioOn)),
+            Some(s) if s.eq_ignore_ascii_case("off") => Ok(Some(CliCommand::AudioOff)),
+            _ => Err("usage: audio on | audio off".to_owned()),
+        },
         "pair" | "cancel" | "connect" | "status" | "help" | "?" | "quit" | "exit" => {
             Err(format!("command `{verb}` does not take arguments"))
         }
         _ => Err(format!(
-            "unknown command: `{trimmed}` (try: pair, cancel, connect, forget [BD_ADDR], wav <path|stop>, status, help, quit)"
+            "unknown command: `{trimmed}` (try: pair, cancel, connect, forget [BD_ADDR], wav <path|stop>, audio <on|off>, status, help, quit)"
         )),
     }
 }
@@ -945,7 +688,7 @@ fn process_actions(
     sdp: &SdpServer,
     pairing: &PairingManager,
     auth: &mut AuthCoordinator,
-    media_recorder: &mut MediaRecorder,
+    media: &mut MediaPipeline,
     acl_tx: &mut AclTxQueue,
     cmd_queue: &mut HciCmdQueue,
     usb: &UsbTransport,
@@ -1143,6 +886,7 @@ fn process_actions(
                         sbc = %format_sbc_config(config),
                         "AVDTP stream configured"
                     );
+                    media.on_stream_configured(config);
                 }
                 AvdtpAction::StreamStarted { handle, config } => {
                     tracing::info!(
@@ -1150,23 +894,24 @@ fn process_actions(
                         sbc = %format_sbc_config(config),
                         "AVDTP stream started"
                     );
+                    media.on_stream_started(config, now);
                 }
                 AvdtpAction::StreamSuspended { handle } => {
                     tracing::info!(
                         handle = format_args!("0x{:04X}", handle.raw()),
                         "AVDTP stream suspended"
                     );
-                    media_recorder.on_stream_stopped();
+                    media.on_stream_suspended(now);
                 }
                 AvdtpAction::StreamClosed { handle } => {
                     tracing::info!(
                         handle = format_args!("0x{:04X}", handle.raw()),
                         "AVDTP stream closed"
                     );
-                    media_recorder.on_stream_stopped();
+                    media.on_stream_closed();
                 }
                 AvdtpAction::MediaPacket { payload, .. } => {
-                    media_recorder.on_media_packet(&payload);
+                    media.on_media_packet(&payload, now);
                 }
                 AvdtpAction::StatusChanged(msg) => {
                     tracing::info!(status = %msg, "AVDTP status changed");
@@ -1431,14 +1176,14 @@ fn log_hci_event(ev: &HciEvent) {
 
 fn log_help() {
     tracing::info!(
-        "commands: pair | cancel | connect | forget [BD_ADDR] | wav <path|stop> | status | help | quit"
+        "commands: pair | cancel | connect | forget [BD_ADDR] | wav <path|stop> | audio <on|off> | status | help | quit"
     );
 }
 
 fn log_status(
     pairing: &PairingManager,
     avdtp: &AvdtpManager,
-    media_recorder: &MediaRecorder,
+    media: &MediaPipeline,
     store_data: &StoreData,
     acl_tx: &AclTxQueue,
     cmd_queue: &HciCmdQueue,
@@ -1459,8 +1204,25 @@ fn log_status(
         ),
         None => ("Idle".to_owned(), "none".to_owned()),
     };
-    let stats = media_recorder.stats();
-    let wav_path = media_recorder
+    let stats = media.decode_stats();
+    let audio_stats = media.audio_stats();
+    let audio_dst = match (audio_stats.dst_sample_rate, audio_stats.dst_channels) {
+        (Some(rate), Some(ch)) => format!("{rate}/{ch}"),
+        _ => "none".to_owned(),
+    };
+    let (jitter_fill_ms, jitter_target_ms, drift_ppm, underruns, overrun_drops, overrun_skips) =
+        match audio_stats.metrics {
+            Some(m) => (
+                m.fill_ms,
+                m.target_ms,
+                m.rate_ppm,
+                m.underruns,
+                m.overrun_drops,
+                m.overrun_skips,
+            ),
+            None => (0.0, 0.0, 0, 0, 0, 0),
+        };
+    let wav_path = media
         .active_wav_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "none".to_owned());
@@ -1477,6 +1239,18 @@ fn log_status(
         frames_decoded = stats.frames_decoded,
         frames_dropped = stats.frames_dropped,
         wav_path = %wav_path,
+        audio_enabled = media.is_audio_enabled(),
+        audio_state = ?audio_stats.state,
+        audio_device = audio_stats.device_name.as_deref().unwrap_or("none"),
+        audio_dst = %audio_dst,
+        jitter_fill_ms = format_args!("{jitter_fill_ms:.1}"),
+        jitter_target_ms = format_args!("{jitter_target_ms:.1}"),
+        drift_ppm,
+        underruns,
+        overrun_drops,
+        overrun_skips,
+        xruns = audio_stats.xruns,
+        device_rebuilds = audio_stats.device_rebuilds,
         reconnect_suppressed = pairing.is_reconnect_suppressed(),
         last_connected = store_data.last_connected.as_deref().unwrap_or("none"),
         known_count = known.len(),
@@ -1509,6 +1283,7 @@ fn run(args: CliArgs) -> Result<(), String> {
         known_devices = known_peers.len(),
         last_connected = last_connected.map(|a| a.to_colon_string()).as_deref().unwrap_or("none"),
         wav_path = args.wav_path.as_ref().map(|p| p.display().to_string()).as_deref().unwrap_or("none"),
+        audio_enabled = !args.no_audio,
         "loaded paired device store"
     );
 
@@ -1551,7 +1326,7 @@ fn run(args: CliArgs) -> Result<(), String> {
     let mut pairing = PairingManager::new(known_peers, last_connected);
     let mut l2cap = L2capManager::new();
     let mut avdtp = AvdtpManager::new();
-    let mut media_recorder = MediaRecorder::new(args.wav_path);
+    let mut media = MediaPipeline::new(args.wav_path, !args.no_audio);
     let sdp = SdpServer::default_a2dp_sink();
     let start = Instant::now();
 
@@ -1568,7 +1343,7 @@ fn run(args: CliArgs) -> Result<(), String> {
         ),
         Flow::ExitClean
     ) {
-        media_recorder.finish();
+        media.finish();
         usb.shutdown(false);
         return Ok(());
     }
@@ -1649,7 +1424,7 @@ fn run(args: CliArgs) -> Result<(), String> {
                                 &mut acl_rx,
                                 &mut l2cap,
                             ));
-                            media_recorder.on_stream_stopped();
+                            media.on_stream_closed();
                         }
                         HciEvent::CommandStatus { status, opcode, .. } if *status != 0x00 => {
                             auth.on_command_status_error(*opcode);
@@ -1686,7 +1461,7 @@ fn run(args: CliArgs) -> Result<(), String> {
                                 &sdp,
                                 &pairing,
                                 &mut auth,
-                                &mut media_recorder,
+                                &mut media,
                                 &mut acl_tx,
                                 &mut cmd_queue,
                                 &usb,
@@ -1715,7 +1490,7 @@ fn run(args: CliArgs) -> Result<(), String> {
                             &sdp,
                             &pairing,
                             &mut auth,
-                            &mut media_recorder,
+                            &mut media,
                             &mut acl_tx,
                             &mut cmd_queue,
                             &usb,
@@ -1846,17 +1621,25 @@ fn run(args: CliArgs) -> Result<(), String> {
                     }
                     Ok(Some(CliCommand::WavStart(path))) => {
                         tracing::info!(path = %path.display(), "WAV recording target set");
-                        media_recorder.set_wav_path(Some(path));
+                        media.set_wav_path(Some(path));
                     }
                     Ok(Some(CliCommand::WavStop)) => {
                         tracing::info!("WAV recording stopped");
-                        media_recorder.set_wav_path(None);
+                        media.set_wav_path(None);
+                    }
+                    Ok(Some(CliCommand::AudioOn)) => {
+                        tracing::info!("live audio playback enabled");
+                        media.set_audio_enabled(true);
+                    }
+                    Ok(Some(CliCommand::AudioOff)) => {
+                        tracing::info!("live audio playback disabled");
+                        media.set_audio_enabled(false);
                     }
                     Ok(Some(CliCommand::Status)) => {
                         log_status(
                             &pairing,
                             &avdtp,
-                            &media_recorder,
+                            &media,
                             &store_data,
                             &acl_tx,
                             &cmd_queue,
@@ -1877,6 +1660,7 @@ fn run(args: CliArgs) -> Result<(), String> {
         }
 
         let tick_now = now_ms(start);
+        media.tick(tick_now);
         let tick_actions = pairing.tick(tick_now);
         let l2cap_tick = l2cap.tick(tick_now);
         let avdtp_tick = avdtp.tick(tick_now);
@@ -1900,7 +1684,7 @@ fn run(args: CliArgs) -> Result<(), String> {
                 &sdp,
                 &pairing,
                 &mut auth,
-                &mut media_recorder,
+                &mut media,
                 &mut acl_tx,
                 &mut cmd_queue,
                 &usb,
@@ -1912,7 +1696,7 @@ fn run(args: CliArgs) -> Result<(), String> {
         }
     };
 
-    media_recorder.finish();
+    media.finish();
     usb.shutdown(graceful_shutdown);
     Ok(())
 }
@@ -2562,108 +2346,27 @@ mod tests {
         );
     }
 
-    fn sbc_crc8(bytes: &[u8], trailing_bits: usize) -> u8 {
-        let mut crc = 0x0Fu8;
-        for &b in bytes {
-            for bit in (0..8).rev() {
-                let data_bit = (b >> bit) & 1;
-                let msb = (crc >> 7) & 1;
-                crc <<= 1;
-                if (msb ^ data_bit) != 0 {
-                    crc ^= 0x1D;
-                }
-            }
-        }
-        // Trailing zero bits (used for scale factor nibbles).
-        for _ in 0..trailing_bits {
-            let msb = (crc >> 7) & 1;
-            crc <<= 1;
-            if msb != 0 {
-                crc ^= 0x1D;
-            }
-        }
-        crc
-    }
-
-    /// Builds a valid silent SBC frame (16 blocks, 8 subbands, Loudness) for unit tests.
-    fn make_silent_sbc_frame(freq_bits: u8, channel_mode_bits: u8, bitpool: u8) -> Vec<u8> {
-        // settings: freq(2) | blocks=11(16) | ch_mode(2) | alloc=0(Loudness) | subbands=1(8)
-        let settings = (freq_bits << 6) | (0x03 << 4) | (channel_mode_bits << 2) | 0x01;
-        let subbands = 8usize;
-        let blocks = 16usize;
-        let body_len = match channel_mode_bits {
-            0 => (4 * subbands) / 8 + (blocks * bitpool as usize).div_ceil(8),
-            1 => (4 * subbands * 2) / 8 + (blocks * 2 * bitpool as usize).div_ceil(8),
-            2 => (4 * subbands * 2) / 8 + (blocks * bitpool as usize).div_ceil(8),
-            3 => (4 * subbands * 2) / 8 + (subbands + blocks * bitpool as usize).div_ceil(8),
-            _ => unreachable!(),
-        };
-        let mut frame = vec![0u8; 4 + body_len];
-        frame[0] = 0x9C;
-        frame[1] = settings;
-        frame[2] = bitpool;
-        let crc_full_bytes = match channel_mode_bits {
-            0 => 4, // 8 * 4-bit scale factors
-            1 | 2 => 8,
-            3 => 9, // 8-bit join + 16 * 4-bit scale factors
-            _ => unreachable!(),
-        };
-        // For JointStereo, frame[4] is the join byte followed by 16 scale factor nibbles.
-        let mut crc_slice = Vec::with_capacity(2 + crc_full_bytes);
-        crc_slice.extend_from_slice(&frame[1..3]);
-        crc_slice.extend_from_slice(&frame[4..4 + crc_full_bytes]);
-        frame[3] = sbc_crc8(&crc_slice, 0);
-        frame
-    }
-
-    fn make_rtp_sbc_packet(seq: u16, frames: &[Vec<u8>]) -> Vec<u8> {
-        let mut pkt = Vec::new();
-        // RFC 3550 fixed header: V=2, P=0, X=0, CC=0, M=0, PT=96
-        pkt.push(0x80);
-        pkt.push(96);
-        pkt.extend_from_slice(&seq.to_be_bytes());
-        pkt.extend_from_slice(&(u32::from(seq) * 128).to_be_bytes());
-        pkt.extend_from_slice(&0x1234_5678u32.to_be_bytes());
-        // A2DP SBC media payload header: F=0, S=0, L=0, num_frames
-        pkt.push((frames.len() & 0x0F) as u8);
-        for f in frames {
-            pkt.extend_from_slice(f);
-        }
-        pkt
-    }
-
-    fn read_wav_header_info(path: &std::path::Path) -> (u32, u16, u32, usize) {
-        let bytes = std::fs::read(path).expect("read WAV file");
-        assert!(bytes.len() >= 44, "WAV shorter than 44-byte header");
-        assert_eq!(&bytes[0..4], b"RIFF");
-        assert_eq!(&bytes[8..12], b"WAVE");
-        assert_eq!(&bytes[12..16], b"fmt ");
-        assert_eq!(&bytes[36..40], b"data");
-        let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        let channels = u16::from_le_bytes(bytes[22..24].try_into().unwrap());
-        let sample_rate = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
-        let data_size = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
-        assert_eq!(riff_size, 36 + data_size);
-        assert_eq!(bytes.len() - 44, data_size as usize);
-        (sample_rate, channels, data_size, bytes.len())
-    }
-
     #[test]
     fn parse_args_supports_optional_wav_flag_and_cli_wav_commands() {
         assert_eq!(
             parse_args(std::iter::empty::<&str>()),
-            Ok(CliArgs { wav_path: None })
+            Ok(CliArgs {
+                wav_path: None,
+                no_audio: false,
+            })
         );
         assert_eq!(
             parse_args(["--wav", "out.wav"]),
             Ok(CliArgs {
                 wav_path: Some(std::path::PathBuf::from("out.wav")),
+                no_audio: false,
             })
         );
         assert_eq!(
             parse_args(["--wav=out.wav"]),
             Ok(CliArgs {
                 wav_path: Some(std::path::PathBuf::from("out.wav")),
+                no_audio: false,
             })
         );
         assert!(parse_args(["--wav"]).is_err());
@@ -2689,6 +2392,44 @@ mod tests {
     }
 
     #[test]
+    fn parse_args_supports_no_audio_and_wav_flags() {
+        assert_eq!(
+            parse_args(["--no-audio"]),
+            Ok(CliArgs {
+                wav_path: None,
+                no_audio: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["--wav", "foo.wav", "--no-audio"]),
+            Ok(CliArgs {
+                wav_path: Some(std::path::PathBuf::from("foo.wav")),
+                no_audio: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["--no-audio", "--wav=foo.wav"]),
+            Ok(CliArgs {
+                wav_path: Some(std::path::PathBuf::from("foo.wav")),
+                no_audio: true,
+            })
+        );
+        assert!(parse_args(["--no-audio=1"]).is_err());
+    }
+
+    #[test]
+    fn parse_cli_command_supports_audio_on_and_off() {
+        assert_eq!(parse_cli_command("audio on"), Ok(Some(CliCommand::AudioOn)));
+        assert_eq!(
+            parse_cli_command("AUDIO OFF"),
+            Ok(Some(CliCommand::AudioOff))
+        );
+        assert!(parse_cli_command("audio").is_err());
+        assert!(parse_cli_command("audio maybe").is_err());
+        assert!(parse_cli_command("audio on extra").is_err());
+    }
+
+    #[test]
     fn auth_failure_does_not_clear_already_encrypted_l2cap() {
         let handle = ConnHandle::new(0x0042);
         let mut auth = AuthCoordinator::default();
@@ -2710,180 +2451,6 @@ mod tests {
         let (cmd2, _actions2) = handle_auth_complete_event(0x05, unenc, &mut auth, &mut l2cap);
         assert_eq!(cmd2, None);
         assert!(!l2cap.is_encrypted(unenc));
-    }
-
-    #[test]
-    fn avdtp_media_pipeline_decodes_to_wav_rotates_on_format_change_and_resets_on_suspend() {
-        use bt_core::avdtp::codec::{
-            CODEC_TYPE_SBC, MEDIA_TYPE_AUDIO, MessageType, SbcCodecInfo, ServiceCapability,
-            SignalId, SignalingMessage, encode_capabilities, encode_signaling,
-        };
-        use bt_core::avdtp::{AvdtpAction, AvdtpManager, LOCAL_SINK_SEID, SepState};
-
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "bt-receiver-m3-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
-        let base_wav = tmp_dir.join("out.wav");
-
-        let handle = ConnHandle::new(0x0042);
-        let sig_cid = 0x0040;
-        let media_cid = 0x0041;
-        let mut avdtp = AvdtpManager::new();
-        let mut recorder = MediaRecorder::new(Some(base_wav.clone()));
-
-        assert!(avdtp.on_channel_opened(handle, sig_cid, 0).is_empty());
-
-        // SetConfiguration: 44.1 kHz, JointStereo, 16 blocks, 8 subbands, Loudness, bp 2..53.
-        let cfg_44k = SbcCodecInfo {
-            frequency_mask: 0x02,
-            channel_mode_mask: 0x01,
-            block_len_mask: 0x01,
-            subbands_mask: 0x01,
-            allocation_mask: 0x01,
-            min_bitpool: 2,
-            max_bitpool: 53,
-        };
-        let mut set_cfg_params = vec![LOCAL_SINK_SEID << 2, 1 << 2];
-        set_cfg_params.extend_from_slice(&encode_capabilities(&[
-            ServiceCapability::MediaTransport,
-            ServiceCapability::MediaCodec {
-                media_type: MEDIA_TYPE_AUDIO,
-                codec_type: CODEC_TYPE_SBC,
-                info: cfg_44k.encode().to_vec(),
-            },
-        ]));
-        let _ = avdtp.on_channel_data(
-            handle,
-            sig_cid,
-            &encode_signaling(&SignalingMessage {
-                transaction_label: 1,
-                message_type: MessageType::Command,
-                signal_id: SignalId::SetConfiguration,
-                params: set_cfg_params,
-            }),
-        );
-        let _ = avdtp.on_channel_data(
-            handle,
-            sig_cid,
-            &encode_signaling(&SignalingMessage {
-                transaction_label: 2,
-                message_type: MessageType::Command,
-                signal_id: SignalId::Open,
-                params: vec![LOCAL_SINK_SEID << 2],
-            }),
-        );
-        assert!(avdtp.on_channel_opened(handle, media_cid, 10).is_empty());
-        let _ = avdtp.on_channel_data(
-            handle,
-            sig_cid,
-            &encode_signaling(&SignalingMessage {
-                transaction_label: 3,
-                message_type: MessageType::Command,
-                signal_id: SignalId::Start,
-                params: vec![LOCAL_SINK_SEID << 2],
-            }),
-        );
-        assert_eq!(avdtp.sep_state(handle), SepState::Streaming);
-
-        // Send synthetic RTP+SBC 44.1 kHz JointStereo packet through AVDTP -> MediaRecorder.
-        let pkt_44k = make_rtp_sbc_packet(1, &[make_silent_sbc_frame(0b10, 0b11, 35)]);
-        let actions_44k = avdtp.on_channel_data(handle, media_cid, &pkt_44k);
-        assert!(actions_44k
-            .iter()
-            .any(|a| matches!(a, AvdtpAction::MediaPacket { .. })));
-        for action in actions_44k {
-            if let AvdtpAction::MediaPacket { payload, .. } = action {
-                recorder.on_media_packet(&payload);
-            }
-        }
-        assert_eq!(recorder.stats().frames_decoded, 1);
-
-        // Suspend resets decoder and finalizes the first WAV file.
-        let suspend_actions = avdtp.on_channel_data(
-            handle,
-            sig_cid,
-            &encode_signaling(&SignalingMessage {
-                transaction_label: 4,
-                message_type: MessageType::Command,
-                signal_id: SignalId::Suspend,
-                params: vec![LOCAL_SINK_SEID << 2],
-            }),
-        );
-        assert!(suspend_actions
-            .iter()
-            .any(|a| matches!(a, AvdtpAction::StreamSuspended { .. })));
-        recorder.on_stream_stopped();
-        assert!(recorder.writer.is_none());
-
-        let (rate1, ch1, data1, _) = read_wav_header_info(&base_wav);
-        assert_eq!(rate1, 44_100);
-        assert_eq!(ch1, 2);
-        assert!(data1 > 0);
-
-        // Reconfigure to 48 kHz Stereo and Start again.
-        let cfg_48k = SbcCodecInfo {
-            frequency_mask: 0x01,
-            channel_mode_mask: 0x02,
-            block_len_mask: 0x01,
-            subbands_mask: 0x01,
-            allocation_mask: 0x01,
-            min_bitpool: 2,
-            max_bitpool: 51,
-        };
-        let mut reconf_params = vec![LOCAL_SINK_SEID << 2];
-        reconf_params.extend_from_slice(&encode_capabilities(&[ServiceCapability::MediaCodec {
-            media_type: MEDIA_TYPE_AUDIO,
-            codec_type: CODEC_TYPE_SBC,
-            info: cfg_48k.encode().to_vec(),
-        }]));
-        let _ = avdtp.on_channel_data(
-            handle,
-            sig_cid,
-            &encode_signaling(&SignalingMessage {
-                transaction_label: 5,
-                message_type: MessageType::Command,
-                signal_id: SignalId::Reconfigure,
-                params: reconf_params,
-            }),
-        );
-        let _ = avdtp.on_channel_data(
-            handle,
-            sig_cid,
-            &encode_signaling(&SignalingMessage {
-                transaction_label: 6,
-                message_type: MessageType::Command,
-                signal_id: SignalId::Start,
-                params: vec![LOCAL_SINK_SEID << 2],
-            }),
-        );
-
-        let pkt_48k = make_rtp_sbc_packet(2, &[make_silent_sbc_frame(0b11, 0b10, 35)]);
-        for action in avdtp.on_channel_data(handle, media_cid, &pkt_48k) {
-            if let AvdtpAction::MediaPacket { payload, .. } = action {
-                recorder.on_media_packet(&payload);
-            }
-        }
-        assert_eq!(recorder.stats().frames_decoded, 2);
-        recorder.finish();
-
-        let rotated_wav = tmp_dir.join("out-48000hz-2ch-1.wav");
-        assert!(rotated_wav.exists(), "rotated 48kHz WAV must exist");
-        let (rate2, ch2, data2, _) = read_wav_header_info(&rotated_wav);
-        assert_eq!(rate2, 48_000);
-        assert_eq!(ch2, 2);
-        assert!(data2 > 0);
-
-        // First WAV remains untouched at 44.1 kHz.
-        let (rate1_after, ch1_after, data1_after, _) = read_wav_header_info(&base_wav);
-        assert_eq!((rate1_after, ch1_after, data1_after), (44_100, 2, data1));
-
-        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
