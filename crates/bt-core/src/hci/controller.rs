@@ -423,6 +423,68 @@ impl AclRxReassembler {
     }
 }
 
+/// Host-to-controller HCI command flow-control queue (BT Core Spec Vol 4, Part E, §4.4).
+///
+/// Tracks the controller's `Num_HCI_Command_Packets` credit so clones with a single
+/// command buffer slot (such as CSR8510) never receive overlapping commands.
+#[derive(Debug)]
+pub struct HciCmdQueue {
+    credits: u8,
+    queue: VecDeque<HciCommand>,
+}
+
+impl Default for HciCmdQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HciCmdQueue {
+    pub fn new() -> Self {
+        Self {
+            credits: 1,
+            queue: VecDeque::new(),
+        }
+    }
+
+    pub fn enqueue(&mut self, cmd: HciCommand) {
+        self.queue.push_back(cmd);
+    }
+
+    pub fn poll_tx(&mut self) -> Option<HciCommand> {
+        if self.credits == 0 {
+            return None;
+        }
+        let cmd = self.queue.pop_front()?;
+        self.credits -= 1;
+        Some(cmd)
+    }
+
+    pub fn on_event(&mut self, ev: &HciEvent) {
+        match ev {
+            HciEvent::CommandComplete {
+                num_hci_command_packets,
+                ..
+            }
+            | HciEvent::CommandStatus {
+                num_hci_command_packets,
+                ..
+            } => {
+                self.credits = *num_hci_command_packets;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn credits(&self) -> u8 {
+        self.credits
+    }
+
+    pub fn pending(&self) -> usize {
+        self.queue.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,5 +865,59 @@ mod tests {
                 actual: 7,
             })
         );
+    }
+
+    #[test]
+    fn hci_cmd_queue_enforces_single_command_credit_and_replenishes_on_status_and_complete() {
+        let mut q = HciCmdQueue::new();
+        assert_eq!(q.credits(), 1);
+        assert_eq!(q.pending(), 0);
+
+        let cmd1 = HciCommand::AuthenticationRequested(ConnHandle::new(0x0080));
+        let cmd2 = HciCommand::LinkKeyRequestNegativeReply(BdAddr([1, 2, 3, 4, 5, 6]));
+        let cmd3 = HciCommand::SetConnectionEncryption {
+            handle: ConnHandle::new(0x0080),
+            enable: true,
+        };
+
+        q.enqueue(cmd1.clone());
+        q.enqueue(cmd2.clone());
+        assert_eq!(q.pending(), 2);
+
+        assert_eq!(q.poll_tx(), Some(cmd1));
+        assert_eq!(q.credits(), 0);
+        assert_eq!(q.pending(), 1);
+        assert_eq!(q.poll_tx(), None);
+
+        // CommandStatus with 0 credits keeps queue stalled.
+        q.on_event(&HciEvent::CommandStatus {
+            status: 0x00,
+            num_hci_command_packets: 0,
+            opcode: 0x0411,
+        });
+        assert_eq!(q.credits(), 0);
+        assert_eq!(q.poll_tx(), None);
+
+        // CommandStatus with 1 credit allows the next queued command out.
+        q.on_event(&HciEvent::CommandStatus {
+            status: 0x00,
+            num_hci_command_packets: 1,
+            opcode: 0x0411,
+        });
+        assert_eq!(q.credits(), 1);
+        assert_eq!(q.poll_tx(), Some(cmd2));
+        assert_eq!(q.credits(), 0);
+        assert_eq!(q.pending(), 0);
+
+        // CommandComplete with 1 credit replenishes the slot.
+        q.on_event(&HciEvent::CommandComplete {
+            num_hci_command_packets: 1,
+            opcode: 0x040C,
+            return_params: vec![0x00],
+        });
+        assert_eq!(q.credits(), 1);
+        q.enqueue(cmd3.clone());
+        assert_eq!(q.poll_tx(), Some(cmd3));
+        assert_eq!(q.credits(), 0);
     }
 }

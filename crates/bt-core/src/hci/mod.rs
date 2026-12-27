@@ -2,3 +2,5 @@
 
 pub mod codec;
 pub mod controller;
+
+pub use controller::HciCmdQueue;

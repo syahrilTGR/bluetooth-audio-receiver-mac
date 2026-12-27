@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use bt_core::hci::codec::{
     decode_event, encode_command, AclHeader, HciCommand, HciEvent, DEFAULT_COD,
 };
-use bt_core::hci::controller::{AclTxQueue, ControllerInfo, ControllerInit, InitStatus};
+use bt_core::hci::controller::{
+    AclTxQueue, ControllerInfo, ControllerInit, HciCmdQueue, InitStatus,
+};
 use bt_core::pairing::{PairingAction, PairingManager, PeerRecord};
 use bt_core::types::{BdAddr, DisconnectReason, LinkKey};
 use bt_store::{default_store_path, DeviceStore, StoreData, StoredDevice};
@@ -380,22 +382,35 @@ fn persist_store_action(
     Ok(true)
 }
 
+fn drain_cmd_queue(cmd_queue: &mut HciCmdQueue, usb: &UsbTransport) -> Flow {
+    while let Some(cmd) = cmd_queue.poll_tx() {
+        match send_hci_command(usb, &cmd) {
+            Ok(Flow::Continue) => {}
+            Ok(Flow::ExitClean) => return Flow::ExitClean,
+            Err(err) => {
+                tracing::error!("{err}");
+                return Flow::ExitClean;
+            }
+        }
+    }
+    Flow::Continue
+}
+
 fn execute_actions(
     actions: Vec<PairingAction>,
+    cmd_queue: &mut HciCmdQueue,
     usb: &UsbTransport,
     store: &DeviceStore,
     store_data: &mut StoreData,
 ) -> Flow {
     for action in actions {
         match &action {
-            PairingAction::SendCommand(cmd) => match send_hci_command(usb, cmd) {
-                Ok(Flow::Continue) => {}
-                Ok(Flow::ExitClean) => return Flow::ExitClean,
-                Err(err) => {
-                    tracing::error!("{err}");
+            PairingAction::SendCommand(cmd) => {
+                cmd_queue.enqueue(cmd.clone());
+                if matches!(drain_cmd_queue(cmd_queue, usb), Flow::ExitClean) {
                     return Flow::ExitClean;
                 }
-            },
+            }
             PairingAction::PersistDevice { peer, .. } => {
                 match persist_store_action(store_data, &action, |d| {
                     store.save(d).map_err(|e| e.to_string())
@@ -594,7 +609,30 @@ fn log_hci_event(ev: &HciEvent) {
         HciEvent::NumberOfCompletedPackets { entries } => {
             tracing::debug!(?entries, "NumberOfCompletedPackets");
         }
-        HciEvent::CommandStatus { .. } | HciEvent::CommandComplete { .. } => {}
+        HciEvent::CommandStatus {
+            status,
+            num_hci_command_packets,
+            opcode,
+        } => {
+            tracing::debug!(
+                status = format_args!("0x{status:02X}"),
+                credits = num_hci_command_packets,
+                opcode = format_args!("0x{opcode:04X}"),
+                "CommandStatus"
+            );
+        }
+        HciEvent::CommandComplete {
+            num_hci_command_packets,
+            opcode,
+            return_params,
+        } => {
+            tracing::debug!(
+                credits = num_hci_command_packets,
+                opcode = format_args!("0x{opcode:04X}"),
+                status = format_args!("0x{:02X}", return_params.first().copied().unwrap_or(0x00)),
+                "CommandComplete"
+            );
+        }
         HciEvent::Unknown { code, params } => {
             tracing::debug!(
                 code = format_args!("0x{code:02X}"),
@@ -611,7 +649,12 @@ fn log_help() {
     );
 }
 
-fn log_status(pairing: &PairingManager, store_data: &StoreData, acl_tx: &AclTxQueue) {
+fn log_status(
+    pairing: &PairingManager,
+    store_data: &StoreData,
+    acl_tx: &AclTxQueue,
+    cmd_queue: &HciCmdQueue,
+) {
     let active = match pairing.active_peer() {
         Some((handle, bd_addr, encrypted)) => {
             format!("connected(handle=0x{:04X}, peer={bd_addr}, encrypted={encrypted})", handle.raw())
@@ -631,6 +674,8 @@ fn log_status(pairing: &PairingManager, store_data: &StoreData, acl_tx: &AclTxQu
         known_count = known.len(),
         known_devices = %known.join(", "),
         acl_credits = acl_tx.credits(),
+        cmd_credits = cmd_queue.credits(),
+        cmd_pending = cmd_queue.pending(),
         "receiver status"
     );
 }
@@ -690,12 +735,13 @@ fn run() -> Result<(), String> {
     );
 
     let mut acl_tx = AclTxQueue::new(info.acl_mtu, info.acl_max_pkts);
+    let mut cmd_queue = HciCmdQueue::new();
     let mut pairing = PairingManager::new(known_peers, last_connected);
     let start = Instant::now();
 
     let initial_actions = pairing.on_controller_ready(now_ms(start));
     if matches!(
-        execute_actions(initial_actions, &usb, &store, &mut store_data),
+        execute_actions(initial_actions, &mut cmd_queue, &usb, &store, &mut store_data),
         Flow::ExitClean
     ) {
         usb.shutdown(false);
@@ -710,6 +756,7 @@ fn run() -> Result<(), String> {
             Ok(UsbRxPacket::Event(raw)) => match decode_event(&raw) {
                 Ok(ev) => {
                     log_hci_event(&ev);
+                    cmd_queue.on_event(&ev);
                     match &ev {
                         HciEvent::NumberOfCompletedPackets { entries } => {
                             for &(handle, count) in entries {
@@ -727,9 +774,10 @@ fn run() -> Result<(), String> {
                     }
                     let actions = pairing.on_event(&ev, now_ms(start));
                     if matches!(
-                        execute_actions(actions, &usb, &store, &mut store_data),
+                        execute_actions(actions, &mut cmd_queue, &usb, &store, &mut store_data),
                         Flow::ExitClean
-                    ) {
+                    ) || matches!(drain_cmd_queue(&mut cmd_queue, &usb), Flow::ExitClean)
+                    {
                         usb.shutdown(false);
                         return Ok(());
                     }
@@ -782,7 +830,7 @@ fn run() -> Result<(), String> {
                         } else {
                             let actions = pairing.start_pairing(now_ms(start));
                             if matches!(
-                                execute_actions(actions, &usb, &store, &mut store_data),
+                                execute_actions(actions, &mut cmd_queue, &usb, &store, &mut store_data),
                                 Flow::ExitClean
                             ) {
                                 usb.shutdown(false);
@@ -795,7 +843,7 @@ fn run() -> Result<(), String> {
                         if actions.is_empty() {
                             tracing::info!("pairing mode is not open");
                         } else if matches!(
-                            execute_actions(actions, &usb, &store, &mut store_data),
+                            execute_actions(actions, &mut cmd_queue, &usb, &store, &mut store_data),
                             Flow::ExitClean
                         ) {
                             usb.shutdown(false);
@@ -816,7 +864,7 @@ fn run() -> Result<(), String> {
                                     "cannot start reconnect (no last-connected paired device or connection attempt already in progress)"
                                 );
                             } else if matches!(
-                                execute_actions(actions, &usb, &store, &mut store_data),
+                                execute_actions(actions, &mut cmd_queue, &usb, &store, &mut store_data),
                                 Flow::ExitClean
                             ) {
                                 usb.shutdown(false);
@@ -829,7 +877,7 @@ fn run() -> Result<(), String> {
                             Ok(addr) => {
                                 let actions = pairing.forget_device(addr);
                                 if matches!(
-                                    execute_actions(actions, &usb, &store, &mut store_data),
+                                    execute_actions(actions, &mut cmd_queue, &usb, &store, &mut store_data),
                                     Flow::ExitClean
                                 ) {
                                     usb.shutdown(false);
@@ -840,7 +888,7 @@ fn run() -> Result<(), String> {
                         }
                     }
                     Ok(Some(CliCommand::Status)) => {
-                        log_status(&pairing, &store_data, &acl_tx);
+                        log_status(&pairing, &store_data, &acl_tx, &cmd_queue);
                     }
                     Ok(Some(CliCommand::Help)) => {
                         log_help();
@@ -859,7 +907,7 @@ fn run() -> Result<(), String> {
 
         let tick_actions = pairing.tick(now_ms(start));
         if matches!(
-            execute_actions(tick_actions, &usb, &store, &mut store_data),
+            execute_actions(tick_actions, &mut cmd_queue, &usb, &store, &mut store_data),
             Flow::ExitClean
         ) {
             usb.shutdown(false);
