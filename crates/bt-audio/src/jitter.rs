@@ -9,9 +9,11 @@ pub struct JitterConfig {
     pub relax_interval_ms: f64,
     pub relax_step_ms: f64,
     pub hard_max_fill_ms: f64,
+    pub cold_start_trim_margin_ms: f64,
     pub ema_tau_sec: f64,
     pub kp: f64,
     pub ki: f64,
+    pub integral_err_band_ms: f64,
     pub max_integral: f64,
     pub max_rate_delta: f64,
 }
@@ -27,10 +29,12 @@ impl Default for JitterConfig {
             relax_interval_ms: 30_000.0,
             relax_step_ms: 5.0,
             hard_max_fill_ms: 250.0,
+            cold_start_trim_margin_ms: 15.0,
             ema_tau_sec: 0.5,
             kp: 0.00004,
             ki: 0.000003,
-            max_integral: 0.003,
+            integral_err_band_ms: 20.0,
+            max_integral: 0.001,
             max_rate_delta: 0.005,
         }
     }
@@ -49,6 +53,7 @@ pub struct JitterUpdate {
     pub mode: JitterMode,
     pub rate_factor: f64,
     pub skip_frames: usize,
+    pub cold_start_trim: bool,
 }
 
 /// Observable telemetry snapshot of [`JitterController`].
@@ -116,14 +121,31 @@ impl JitterController {
         match self.mode {
             JitterMode::Buffering => {
                 self.rate_factor = 1.0;
+                let mut skip_frames = 0;
+                let mut cold_start_trim = false;
                 if fill_ms >= self.target_ms * self.config.prefill_ratio {
                     self.mode = JitterMode::Playing;
-                    self.fill_ema_ms = fill_ms;
+                    let margin = self.config.cold_start_trim_margin_ms.max(0.0);
+                    if self.src_rate > 0 && fill_ms > self.target_ms + margin {
+                        let target_frames = (self.target_ms * self.src_rate as f64 / 1000.0)
+                            .round()
+                            .max(0.0) as usize;
+                        skip_frames = buffered_frames.saturating_sub(target_frames);
+                        if skip_frames > 0 {
+                            cold_start_trim = true;
+                            self.fill_ema_ms = self.target_ms;
+                        } else {
+                            self.fill_ema_ms = fill_ms;
+                        }
+                    } else {
+                        self.fill_ema_ms = fill_ms;
+                    }
                 }
                 JitterUpdate {
                     mode: self.mode,
                     rate_factor: self.rate_factor,
-                    skip_frames: 0,
+                    skip_frames,
+                    cold_start_trim,
                 }
             }
             JitterMode::Playing => {
@@ -145,6 +167,7 @@ impl JitterController {
                         mode: self.mode,
                         rate_factor: self.rate_factor,
                         skip_frames,
+                        cold_start_trim: false,
                     };
                 }
 
@@ -154,12 +177,20 @@ impl JitterController {
 
                 let err_ms = self.fill_ema_ms - self.target_ms;
                 let max_integral = self.config.max_integral.max(0.0);
-                self.integral = (self.integral + self.config.ki * err_ms * dt)
-                    .clamp(-max_integral, max_integral);
-
                 let max_rate_delta = self.config.max_rate_delta.max(0.0);
-                let rate_delta = (self.config.kp * err_ms + self.integral)
-                    .clamp(-max_rate_delta, max_rate_delta);
+                let p_term = self.config.kp * err_ms;
+                let raw_pi = p_term + self.integral;
+                let saturating_high = raw_pi >= max_rate_delta && err_ms > 0.0;
+                let saturating_low = raw_pi <= -max_rate_delta && err_ms < 0.0;
+                if err_ms.abs() <= self.config.integral_err_band_ms
+                    && !saturating_high
+                    && !saturating_low
+                {
+                    self.integral = (self.integral + self.config.ki * err_ms * dt)
+                        .clamp(-max_integral, max_integral);
+                }
+
+                let rate_delta = (p_term + self.integral).clamp(-max_rate_delta, max_rate_delta);
                 self.rate_factor = 1.0 + rate_delta;
 
                 self.clean_ms += dt * 1000.0;
@@ -173,6 +204,7 @@ impl JitterController {
                     mode: self.mode,
                     rate_factor: self.rate_factor,
                     skip_frames: 0,
+                    cold_start_trim: false,
                 }
             }
         }
@@ -366,5 +398,87 @@ mod tests {
             assert!(s.fill_ms.is_finite());
             assert!(s.fill_ema_ms.is_finite());
         }
+    }
+
+    #[test]
+    fn cold_start_backlog_trims_to_target_without_incrementing_overrun_skips() {
+        let mut ctrl = JitterController::new(SRC_RATE, JitterConfig::default());
+        assert_eq!(ctrl.config.cold_start_trim_margin_ms, 15.0);
+
+        // 6_300 frames @ 44.1 kHz (~142.86 ms) > 60.0 + 15.0 ms -> cold-start trim to 2_646 frames (60 ms).
+        let u1 = ctrl.update(6_300, 0.01);
+        assert_eq!(u1.mode, JitterMode::Playing);
+        assert!(u1.cold_start_trim);
+        assert_eq!(u1.skip_frames, 6_300 - 2_646);
+        assert_eq!(ctrl.snapshot(2_646).overrun_skips, 0);
+        assert!((ctrl.snapshot(2_646).fill_ema_ms - 60.0).abs() < 1e-9);
+
+        // Calling again at 68.0 ms (<= 75.0 ms) while Playing does not cold-start trim.
+        let frames_68ms = (68.0 * SRC_RATE as f64 / 1000.0).round() as usize;
+        let u2 = ctrl.update(frames_68ms, 0.01);
+        assert!(!u2.cold_start_trim);
+        assert_eq!(u2.skip_frames, 0);
+
+        // Fresh controller entering Playing at 68.0 ms (<= 75.0 ms) does not cold-start trim.
+        let mut ctrl2 = JitterController::new(SRC_RATE, JitterConfig::default());
+        let u3 = ctrl2.update(frames_68ms, 0.01);
+        assert_eq!(u3.mode, JitterMode::Playing);
+        assert!(!u3.cold_start_trim);
+        assert_eq!(u3.skip_frames, 0);
+        assert_eq!(ctrl2.snapshot(frames_68ms).overrun_skips, 0);
+    }
+
+    #[test]
+    fn pi_anti_windup_freezes_integral_during_large_burst_and_avoids_overshoot() {
+        let mut config = JitterConfig::default();
+        assert_eq!(config.integral_err_band_ms, 20.0);
+        assert_eq!(config.max_integral, 0.001);
+        config.ema_tau_sec = 0.001;
+
+        let mut ctrl = JitterController::new(SRC_RATE, config);
+        let frames_60ms = (60.0 * SRC_RATE as f64 / 1000.0).round() as usize;
+        let frames_120ms = (120.0 * SRC_RATE as f64 / 1000.0).round() as usize;
+
+        assert_eq!(ctrl.update(frames_60ms, 0.01).mode, JitterMode::Playing);
+
+        // Inject 120 ms burst (err_ms = +60 > 20) for 5 s: integral must stay frozen.
+        for _ in 0..50 {
+            let u = ctrl.update(frames_120ms, 0.1);
+            assert!(!u.cold_start_trim);
+        }
+
+        // Return to exact 60 ms (err_ms = 0): rate_factor == 1.0 (no integral windup).
+        let u_return = ctrl.update(frames_60ms, 0.1);
+        assert!(
+            (u_return.rate_factor - 1.0).abs() < 1e-12,
+            "expected rate_factor == 1.0 without windup, got {}",
+            u_return.rate_factor
+        );
+
+        // Simulate err_ms = +10 ms until max_integral = 0.001 saturates.
+        let frames_70ms = (70.0 * SRC_RATE as f64 / 1000.0).round() as usize;
+        let mut u_sat = ctrl.update(frames_70ms, 0.1);
+        for _ in 0..500 {
+            u_sat = ctrl.update(frames_70ms, 0.1);
+        }
+        assert!(u_sat.rate_factor <= 1.0 + config.max_rate_delta + 1e-12);
+        let expected_p = config.kp * 10.0;
+        let expected_rate = 1.0 + (expected_p + config.max_integral).min(config.max_rate_delta);
+        assert!(
+            (u_sat.rate_factor - expected_rate).abs() < 1e-6,
+            "expected saturated integral 0.001 -> rate {expected_rate}, got {}",
+            u_sat.rate_factor
+        );
+
+        // Return to 60 ms so P-term drops to 0, verifying integral is clamped at 0.001.
+        let mut u_settled = ctrl.update(frames_60ms, 0.1);
+        for _ in 0..10 {
+            u_settled = ctrl.update(frames_60ms, 0.1);
+        }
+        assert!(
+            (u_settled.rate_factor - (1.0 + 0.001)).abs() < 1e-6,
+            "expected integral clamped at 0.001 (rate 1.001), got {}",
+            u_settled.rate_factor
+        );
     }
 }

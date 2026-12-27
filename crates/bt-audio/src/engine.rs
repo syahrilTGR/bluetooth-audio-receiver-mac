@@ -303,10 +303,15 @@ impl<C: Consumer<Item = StereoFrame>> PlaybackCore<C> {
         let dt_sec = dst_frames as f64 / dst_rate;
 
         if playing && self.pending_skip_frames == 0 {
-            let usable_frames = self.cons.occupied_len();
+            let usable_frames = count_active_epoch_frames(&self.cons, active_epoch);
             let update = self.jitter.update(usable_frames, dt_sec);
             if update.skip_frames > 0 {
-                self.pending_skip_frames = update.skip_frames;
+                if update.cold_start_trim && self.fade_gain == 0.0 {
+                    skip_active_epoch_frames(&mut self.cons, active_epoch, update.skip_frames);
+                    self.resampler.reset();
+                } else {
+                    self.pending_skip_frames = update.skip_frames;
+                }
             }
         }
 
@@ -326,11 +331,11 @@ impl<C: Consumer<Item = StereoFrame>> PlaybackCore<C> {
                 if self.fade_gain > 0.0 {
                     let frame = self.step_fade_out(fade_step);
                     if self.fade_gain == 0.0 {
-                        self.execute_pending_skip();
+                        self.execute_pending_skip(active_epoch);
                     }
                     frame
                 } else {
-                    self.execute_pending_skip();
+                    self.execute_pending_skip(active_epoch);
                     self.render_playing_or_buffering(active_epoch, ratio, fade_step)
                 }
             } else {
@@ -415,10 +420,10 @@ impl<C: Consumer<Item = StereoFrame>> PlaybackCore<C> {
     }
 
     #[inline]
-    fn execute_pending_skip(&mut self) {
+    fn execute_pending_skip(&mut self, active_epoch: u32) {
         let to_skip = self.pending_skip_frames;
         self.pending_skip_frames = 0;
-        let _ = self.cons.skip(to_skip);
+        skip_active_epoch_frames(&mut self.cons, active_epoch, to_skip);
         self.resampler.reset();
     }
 
@@ -450,6 +455,56 @@ impl<C: Consumer<Item = StereoFrame>> PlaybackCore<C> {
                 .frames_rendered
                 .fetch_add(rendered_frames, Ordering::Relaxed);
         }
+    }
+}
+
+#[inline]
+fn count_active_epoch_frames<C: Consumer<Item = StereoFrame>>(
+    cons: &C,
+    active_epoch: u32,
+) -> usize {
+    let (s1, s2) = cons.as_slices();
+    let Some(last) = s2.last().or_else(|| s1.last()) else {
+        return 0;
+    };
+    if last.epoch == active_epoch {
+        return s1.len() + s2.len();
+    }
+    let mut count = 0usize;
+    for f in s1.iter().chain(s2.iter()) {
+        if is_older_epoch(f.epoch, active_epoch) {
+            continue;
+        }
+        if f.epoch == active_epoch {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+#[inline]
+fn skip_active_epoch_frames<C: Consumer<Item = StereoFrame>>(
+    cons: &mut C,
+    active_epoch: u32,
+    count: usize,
+) {
+    if count == 0 {
+        return;
+    }
+    let (s1, s2) = cons.as_slices();
+    let safe_count = if s2.last().or_else(|| s1.last()).map(|f| f.epoch) == Some(active_epoch) {
+        count.min(s1.len() + s2.len())
+    } else {
+        s1.iter()
+            .chain(s2.iter())
+            .take_while(|f| f.epoch == active_epoch || is_older_epoch(f.epoch, active_epoch))
+            .count()
+            .min(count)
+    };
+    if safe_count > 0 {
+        let _ = cons.skip(safe_count);
     }
 }
 
@@ -651,18 +706,24 @@ mod tests {
         assert_eq!(pushed, RING_BUFFER_CAPACITY_FRAMES);
         assert_eq!(prod.metrics().overrun_drops, 2_000);
 
-        // (b) Consumer skip on extreme backlog (300 ms = 13_230 frames @ 44.1 kHz) while Playing.
+        // (b) Consumer skip on extreme backlog (> hard_max_fill_ms 250 ms) while Playing.
         let (mut prod2, mut core2) = create_playback_pair(test_config(44_100, 48_000, 2));
         prod2.set_playing(true);
-        let backlog_frames = 13_230;
-        let backlog = vec![i16_from_f32(0.3); backlog_frames * 2];
-        assert_eq!(prod2.push_interleaved_i16(&backlog, 2), backlog_frames);
+        let initial_frames = 2_646; // 60 ms @ 44.1 kHz
+        let initial = vec![i16_from_f32(0.3); initial_frames * 2];
+        assert_eq!(prod2.push_interleaved_i16(&initial, 2), initial_frames);
 
         let mut buf = vec![0.0_f32; 512 * 2];
-        // First render enters Playing; next render triggers hard_max_fill_ms skip and executes it
-        // within a 512-frame (> 240-frame 5 ms fade-out) callback.
+        // First render enters Playing cleanly without cold-start trim.
         core2.render_interleaved_f32(&mut buf);
         assert_eq!(prod2.metrics().mode, JitterMode::Playing);
+        assert_eq!(prod2.metrics().overrun_skips, 0);
+
+        // Push 250 ms while Playing (~299 ms total > 250 ms hard_max_fill_ms); next render
+        // triggers hard_max_fill_ms skip and executes it within a 512-frame callback.
+        let burst_frames = 11_025;
+        let burst = vec![i16_from_f32(0.3); burst_frames * 2];
+        assert_eq!(prod2.push_interleaved_i16(&burst, 2), burst_frames);
         core2.render_interleaved_f32(&mut buf);
 
         let m = prod2.metrics();
@@ -883,5 +944,51 @@ mod tests {
             "expected preserved epoch 0 (+0.3) audio after wraparound, got {}",
             buf[buf.len() - 2]
         );
+    }
+
+    #[test]
+    fn cold_start_145ms_backlog_trims_cleanly_at_zero_gain_without_click() {
+        let (mut prod, mut core) = create_playback_pair(test_config(44_100, 48_000, 2));
+        prod.set_playing(true);
+
+        // 145 ms stereo sine @ 44.1 kHz.
+        let frames_145ms = (145.0 * 44.1_f64).round() as usize;
+        let mut sine = Vec::with_capacity(frames_145ms * 2);
+        for i in 0..frames_145ms {
+            let sample =
+                (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 44_100.0).sin() as f32 * 0.8;
+            let q = i16_from_f32(sample);
+            sine.push(q);
+            sine.push(q);
+        }
+        assert_eq!(prod.push_interleaved_i16(&sine, 2), frames_145ms);
+
+        let mut buf = vec![0.0_f32; 512 * 2];
+        core.render_interleaved_f32(&mut buf);
+
+        let m = prod.metrics();
+        assert_eq!(m.mode, JitterMode::Playing);
+        assert_eq!(m.overrun_skips, 0);
+        assert!(
+            (45.0..=65.0).contains(&m.fill_ms),
+            "expected fill_ms in [45.0, 65.0] after cold-start trim, got {} ms",
+            m.fill_ms
+        );
+
+        // Verify smooth fade-in from 0 with no sample-to-sample jump > 0.05 on either channel.
+        assert!(
+            buf[0].abs() <= 0.05 && buf[1].abs() <= 0.05,
+            "expected fade-in start near 0, got L={} R={}",
+            buf[0],
+            buf[1]
+        );
+        for f in 1..512 {
+            let jump_l = (buf[f * 2] - buf[(f - 1) * 2]).abs();
+            let jump_r = (buf[f * 2 + 1] - buf[(f - 1) * 2 + 1]).abs();
+            assert!(
+                jump_l <= 0.05 && jump_r <= 0.05,
+                "click detected at frame {f}: jump_l={jump_l}, jump_r={jump_r}"
+            );
+        }
     }
 }
