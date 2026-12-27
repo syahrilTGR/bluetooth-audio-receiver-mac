@@ -39,8 +39,9 @@ Dokumen ini mencatat seluruh repositori, spesifikasi, dan crate Rust yang menjad
 | **`bt-classic-sbc` (`0.0.6`)** | https://github.com/MatMaul/bt-classic-rs | MIT OR Apache-2.0 | Decoder SBC fixed-point, `#![no_std]`, `#![deny(unsafe_code)]`, *allocation-free* (dipakai standalone pada `crates/bt-audio`). |
 | **`cpal` (`0.18.2`)** | https://github.com/RustAudio/cpal | Apache-2.0 | Playback audio real-time ke output default CoreAudio (aktif di `crates/bt-audio`). |
 | **`ringbuf` (`0.6.1`)** | https://github.com/agerasev/ringbuf | MIT OR Apache-2.0 | Lock-free SPSC ring buffer untuk jalur audio real-time (aktif di `crates/bt-audio`). |
-| **`winit`** | https://github.com/rust-windowing/winit | Apache-2.0 | *(Direncanakan M5)* Event loop main thread macOS untuk aplikasi menu bar. |
-| **`tray-icon`** | https://github.com/tauri-apps/tray-icon | MIT OR Apache-2.0 | *(Direncanakan M5)* Ikon dan menu bar macOS. |
+| **`futures-core` (`0.3`)** | https://github.com/rust-lang/futures-rs | MIT OR Apache-2.0 | Trait `Stream::poll_next` untuk `nusb::hotplug::HotplugWatch` di `crates/bt-usb` tanpa async runtime (sudah ada di `Cargo.lock` sebagai dependensi transitif `nusb`). |
+| **`winit` (`0.30.13`)** | https://github.com/rust-windowing/winit | Apache-2.0 | *(M5 Task 4)* Event loop main thread macOS untuk aplikasi menu bar. |
+| **`tray-icon` (`0.29.0`)** | https://github.com/tauri-apps/tray-icon | MIT OR Apache-2.0 | *(M5 Task 4)* Ikon dan menu bar macOS. |
 
 ### Kandidat Decoder SBC yang Tidak Dipilih
 

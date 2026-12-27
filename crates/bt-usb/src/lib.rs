@@ -1,5 +1,12 @@
 //! USB HCI transport for CSR8510 Bluetooth dongle via nusb.
 
+pub mod hotplug;
+
+pub use hotplug::{
+    has_csr_dongle_connected, is_csr_dongle, CsrHotplugWatcher, DongleHotplugEvent,
+    HotplugTracker,
+};
+
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};

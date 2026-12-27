@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 bt-core.workspace = true
+futures-core = "0.3"
 nusb.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
