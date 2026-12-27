@@ -1,0 +1,48 @@
+# Referensi, Kutipan Sumber, dan Dependency
+
+Dokumen ini mencatat seluruh repositori, spesifikasi, dan crate Rust yang menjadi rujukan riset maupun dependency project **Syahril Mac Receiver** (`local.syahril.bt-audio-receiver`).
+
+## Aturan Clean-Room & Atribusi
+
+- Inti stack Bluetooth Classic (`hci`, `pairing`, `l2cap`, `sdp`, `avdtp`) ditulis sendiri dari spesifikasi resmi Bluetooth SIG.
+- Referensi berlisensi *copyleft* — seperti driver kernel Linux `btusb.c` (`GPL-2.0`) — **hanya dirujuk untuk fakta perilaku hardware/quirk** (daftar opcode yang bermasalah pada klon CSR8510). Tidak ada kode GPL yang disalin ke repositori ini.
+- Pilihan lisensi repositori ini menunggu keputusan Syahril (file `LICENSE` belum dibuat).
+
+---
+
+## Referensi Quirk Hardware & Protokol (bukan dependency)
+
+| Sumber | URL | Lisensi | Peran dalam Project |
+|---|---|---|---|
+| **Linux kernel `drivers/bluetooth/btusb.c`** | https://github.com/torvalds/linux/blob/master/drivers/bluetooth/btusb.c | GPL-2.0 | Rujukan fakta quirk klon CSR8510 (`0a12:0001`, `bcdDevice 0x8891`, LMP subversion `0x22bb`): larangan `HCI_FLT_CLEAR_ALL`, *stored link key*, dan *erroneous data reporting*; `HCI_QUIRK_RESET_ON_CLOSE` & `HCI_QUIRK_NO_SUSPEND_NOTIFIER`. |
+| **Linux Kernel Bugzilla #60824** | https://bugzilla.kernel.org/show_bug.cgi?id=60824 | — | Dokumentasi bug komunitas *"Cambridge Silicon Radio, Ltd Bluetooth Dongle unusable"* untuk sidik klon CSR8510. |
+| **`MatMaul/bt-classic-rs`** | https://github.com/MatMaul/bt-classic-rs | MIT OR Apache-2.0 | Referensi pembanding arsitektur Bluetooth Classic sans-IO di Rust (tidak dipakai sebagai fondasi stack). |
+| **Bluetooth SIG Specifications** | https://www.bluetooth.com/specifications/specs/ | Standar Bluetooth SIG | Acuan utama protokol: Bluetooth Core Specification (HCI, SSP, L2CAP Basic Mode, SDP), A2DP v1.3/v1.4, dan AVDTP v1.3. |
+
+### Referensi Riset Perbandingan Jalur Native macOS vs Windows (lihat `RISET.md`)
+
+| Sumber | Lisensi | Catatan |
+|---|---|---|
+| Microsoft Learn — `Windows.Media.Audio.AudioPlaybackConnection` | — | Acuan cara kerja A2DP sink native di Windows 10 2004+. |
+| Apple Developer Documentation — `IOBluetooth` (`IOBluetoothSDPServiceRecord`, `IOBluetoothHostController`) | — | Acuan mengapa jalur native macOS berisiko bentrok PSM `0x0019` dengan `bluetoothaudiod`. |
+| Chromium `bluetooth_socket_mac.mm` | BSD-3-Clause | Pembanding pola registrasi SDP & verifikasi PSM di macOS. |
+| `toy/blueutil` | — | Referensi penggunaan API discoverable privat pada macOS (tidak dipakai di jalur dongle). |
+| `btkb` | — | Preseden publikasi record SDP PSM tetap di macOS modern (tidak dipakai di jalur dongle). |
+
+---
+
+## Dependency Crate Rust yang Direncanakan (Permisif)
+
+| Crate / Repo | URL | Lisensi | Kegunaan |
+|---|---|---|---|
+| **`nusb`** | https://github.com/kevinmehall/nusb | MIT OR Apache-2.0 | Transport USB userspace via IOKit di macOS, pure Rust (sudah terbukti pada `hci-probe/`). |
+| **`cpal`** | https://github.com/RustAudio/cpal | Apache-2.0 | Playback audio real-time ke output default CoreAudio. |
+| **`winit`** | https://github.com/rust-windowing/winit | Apache-2.0 | Event loop main thread macOS untuk aplikasi menu bar. |
+| **`tray-icon`** | https://github.com/tauri-apps/tray-icon | MIT OR Apache-2.0 | Ikon dan menu bar macOS. |
+
+### Kandidat Crate Decoder SBC (dipilih 1 setelah uji test vector sebelum M3)
+
+| Crate / Repo | URL | Lisensi | Catatan |
+|---|---|---|---|
+| **`nanoaudio-sbc`** (`AlixANNERAUD/nanoaudio`) | https://github.com/AlixANNERAUD/nanoaudio | MIT | Decoder SBC pure-Rust (`no_std`). |
+| **`bt-classic-sbc`** (`MatMaul/bt-classic-rs`) | https://github.com/MatMaul/bt-classic-rs | MIT OR Apache-2.0 | Decoder SBC fixed-point, *allocation-free*, dapat dipakai standalone. |
