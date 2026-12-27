@@ -1,1 +1,4 @@
 //! Pure sans-IO Bluetooth Classic protocol state machines and types.
+
+pub mod hci;
+pub mod types;
