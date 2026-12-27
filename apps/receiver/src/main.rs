@@ -19,7 +19,7 @@ use bt_core::sdp::SdpServer;
 use bt_core::types::{BdAddr, ConnHandle, DisconnectReason, LinkKey};
 use bt_store::{default_store_path, DeviceStore, StoreData, StoredDevice};
 use bt_usb::{UsbError, UsbRxPacket, UsbTransport};
-use media::{format_sbc_config, MediaPipeline};
+use media::{format_sbc_config, metrics_summary, MediaPipeline};
 use tracing_subscriber::EnvFilter;
 
 const LOCAL_NAME: &str = "Syahril Mac Receiver";
@@ -1210,18 +1210,15 @@ fn log_status(
         (Some(rate), Some(ch)) => format!("{rate}/{ch}"),
         _ => "none".to_owned(),
     };
-    let (jitter_fill_ms, jitter_target_ms, drift_ppm, underruns, overrun_drops, overrun_skips) =
-        match audio_stats.metrics {
-            Some(m) => (
-                m.fill_ms,
-                m.target_ms,
-                m.rate_ppm,
-                m.underruns,
-                m.overrun_drops,
-                m.overrun_skips,
-            ),
-            None => (0.0, 0.0, 0, 0, 0, 0),
-        };
+    let (
+        jitter_fill_ms,
+        jitter_target_ms,
+        drift_ppm,
+        underruns,
+        overrun_drops,
+        overrun_skips,
+    ) = metrics_summary(&audio_stats);
+    let audio_error = audio_stats.last_error.as_ref().map(|e| e.to_string());
     let wav_path = media
         .active_wav_path()
         .map(|p| p.display().to_string())
@@ -1241,6 +1238,7 @@ fn log_status(
         wav_path = %wav_path,
         audio_enabled = media.is_audio_enabled(),
         audio_state = ?audio_stats.state,
+        audio_error = audio_error.as_deref().unwrap_or("none"),
         audio_device = audio_stats.device_name.as_deref().unwrap_or("none"),
         audio_dst = %audio_dst,
         jitter_fill_ms = format_args!("{jitter_fill_ms:.1}"),

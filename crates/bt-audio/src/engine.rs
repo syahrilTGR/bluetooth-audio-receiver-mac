@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
@@ -46,8 +46,9 @@ pub struct PlaybackMetrics {
 }
 
 struct SharedPlaybackState {
-    playing: AtomicBool,
-    active_epoch: AtomicU32,
+    /// Packs `(u64::from(active_epoch) << 1) | u64::from(playing)` so epoch and
+    /// playing flag are always updated and observed atomically together.
+    epoch_state: AtomicU64,
     mode: AtomicU32,
     buffered_frames: AtomicUsize,
     underruns: AtomicU64,
@@ -59,6 +60,23 @@ struct SharedPlaybackState {
     rate_ppm: AtomicI32,
 }
 
+#[inline]
+fn pack_epoch_state(epoch: u32, playing: bool) -> u64 {
+    (u64::from(epoch) << 1) | u64::from(playing)
+}
+
+#[inline]
+fn unpack_epoch_state(packed: u64) -> (u32, bool) {
+    ((packed >> 1) as u32, (packed & 1) != 0)
+}
+
+/// Returns `true` only when `frame_epoch` is strictly older than `active_epoch`
+/// under `u32` wraparound arithmetic.
+#[inline]
+fn is_older_epoch(frame_epoch: u32, active_epoch: u32) -> bool {
+    active_epoch.wrapping_sub(frame_epoch).wrapping_sub(1) < (u32::MAX / 2)
+}
+
 /// Creates a lock-free SPSC playback producer/consumer pair backed by a
 /// [`HeapRb`] of [`RING_BUFFER_CAPACITY_FRAMES`] frames.
 pub fn create_playback_pair(
@@ -67,8 +85,7 @@ pub fn create_playback_pair(
     let rb = HeapRb::<StereoFrame>::new(RING_BUFFER_CAPACITY_FRAMES);
     let (prod, cons) = rb.split();
     let shared = Arc::new(SharedPlaybackState {
-        playing: AtomicBool::new(false),
-        active_epoch: AtomicU32::new(0),
+        epoch_state: AtomicU64::new(pack_epoch_state(0, false)),
         mode: AtomicU32::new(mode_to_u32(JitterMode::Buffering)),
         buffered_frames: AtomicUsize::new(0),
         underruns: AtomicU64::new(0),
@@ -136,7 +153,7 @@ impl PlaybackProducer {
             return 0;
         }
         let ch = src_channels as usize;
-        let epoch = self.shared.active_epoch.load(Ordering::Acquire);
+        let (epoch, _) = unpack_epoch_state(self.shared.epoch_state.load(Ordering::Acquire));
         let mut pushed = 0usize;
         let mut dropped = 0u64;
 
@@ -168,21 +185,49 @@ impl PlaybackProducer {
     }
 
     pub fn set_playing(&self, playing: bool) {
-        self.shared.playing.store(playing, Ordering::Release);
+        let _ = self
+            .shared
+            .epoch_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                let (epoch, _) = unpack_epoch_state(state);
+                Some(pack_epoch_state(epoch, playing))
+            });
     }
 
     /// Suspends playback and advances the epoch so stale queued frames are
     /// discarded lock-free by the real-time consumer.
     pub fn flush_and_suspend(&self) {
-        self.shared.playing.store(false, Ordering::Release);
-        self.shared.active_epoch.fetch_add(1, Ordering::Release);
+        let _ = self
+            .shared
+            .epoch_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                let (epoch, _) = unpack_epoch_state(state);
+                Some(pack_epoch_state(epoch.wrapping_add(1), false))
+            });
     }
 
     /// Advances the epoch and enables playback so only subsequently pushed
     /// frames are consumed.
     pub fn start_epoch(&self) {
-        self.shared.active_epoch.fetch_add(1, Ordering::Release);
-        self.shared.playing.store(true, Ordering::Release);
+        let _ = self
+            .shared
+            .epoch_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                let (epoch, _) = unpack_epoch_state(state);
+                Some(pack_epoch_state(epoch.wrapping_add(1), true))
+            });
+    }
+
+    #[cfg(test)]
+    fn set_epoch_state(&self, epoch: u32, playing: bool) {
+        self.shared
+            .epoch_state
+            .store(pack_epoch_state(epoch, playing), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn push_raw_frame(&mut self, frame: StereoFrame) -> bool {
+        self.prod.try_push(frame).is_ok()
     }
 
     pub fn metrics(&self) -> PlaybackMetrics {
@@ -222,12 +267,12 @@ impl<C: Consumer<Item = StereoFrame>> PlaybackCore<C> {
     ///
     /// Runs strictly allocation-free, lock-free, and I/O-free for real-time audio callbacks.
     pub fn render_samples(&mut self, total_samples: usize, mut write: impl FnMut(usize, f32)) {
-        let active_epoch = self.shared.active_epoch.load(Ordering::Acquire);
-        let playing = self.shared.playing.load(Ordering::Acquire);
+        let (active_epoch, playing) =
+            unpack_epoch_state(self.shared.epoch_state.load(Ordering::Acquire));
 
         if active_epoch != self.seen_epoch {
             while let Some(front) = self.cons.try_peek() {
-                if front.epoch != active_epoch {
+                if is_older_epoch(front.epoch, active_epoch) {
                     let _ = self.cons.try_pop();
                 } else {
                     break;
@@ -413,9 +458,14 @@ fn pop_epoch_frame<C: Consumer<Item = StereoFrame>>(
     cons: &mut C,
     active_epoch: u32,
 ) -> Option<[f32; 2]> {
-    while let Some(frame) = cons.try_pop() {
-        if frame.epoch == active_epoch {
+    while let Some(front) = cons.try_peek() {
+        if is_older_epoch(front.epoch, active_epoch) {
+            let _ = cons.try_pop();
+        } else if front.epoch == active_epoch {
+            let frame = cons.try_pop()?;
             return Some([frame.left, frame.right]);
+        } else {
+            return None;
         }
     }
     None
@@ -423,6 +473,8 @@ fn pop_epoch_frame<C: Consumer<Item = StereoFrame>>(
 
 #[cfg(test)]
 mod tests {
+    use ringbuf::traits::Observer;
+
     use super::*;
 
     fn test_config(src_rate: u32, dst_rate: u32, dst_channels: u16) -> PlaybackConfig {
@@ -723,5 +775,113 @@ mod tests {
         assert_eq!(tail[3], 0.0);
         assert_eq!(tail[6], 0.0);
         assert_eq!(tail[7], 0.0);
+    }
+
+    #[test]
+    fn wrapping_age_epoch_comparison_discards_stale_and_preserves_future_across_u32_max() {
+        assert!(!is_older_epoch(0, 0));
+        assert!(is_older_epoch(0, 1));
+        assert!(!is_older_epoch(1, 0));
+        assert!(is_older_epoch(u32::MAX, 0));
+        assert!(!is_older_epoch(0, u32::MAX));
+        assert!(is_older_epoch(u32::MAX - 1, 1));
+        assert!(!is_older_epoch(1, u32::MAX - 1));
+        assert!(is_older_epoch(0, u32::MAX / 2));
+        assert!(!is_older_epoch(0, u32::MAX / 2 + 1));
+
+        // Direct pop_epoch_frame test: discards older, returns current, preserves newer.
+        let rb = HeapRb::<StereoFrame>::new(8);
+        let (mut raw_prod, mut raw_cons) = rb.split();
+        assert!(raw_prod
+            .try_push(StereoFrame {
+                left: 0.9,
+                right: 0.9,
+                epoch: u32::MAX - 1,
+            })
+            .is_ok());
+        assert!(raw_prod
+            .try_push(StereoFrame {
+                left: -0.4,
+                right: -0.2,
+                epoch: u32::MAX,
+            })
+            .is_ok());
+        assert!(raw_prod
+            .try_push(StereoFrame {
+                left: 0.3,
+                right: 0.6,
+                epoch: 0,
+            })
+            .is_ok());
+        assert_eq!(pop_epoch_frame(&mut raw_cons, u32::MAX), Some([-0.4, -0.2]));
+        assert_eq!(pop_epoch_frame(&mut raw_cons, u32::MAX), None);
+        assert_eq!(raw_cons.occupied_len(), 1);
+        assert_eq!(raw_cons.try_peek().unwrap().epoch, 0);
+
+        // End-to-end PlaybackCore flush + render + wraparound from u32::MAX to 0.
+        let (mut prod, mut core) = create_playback_pair(test_config(44_100, 48_000, 2));
+        prod.set_epoch_state(u32::MAX - 1, true);
+
+        // Stale frames (u32::MAX - 1, +0.8).
+        for _ in 0..500 {
+            assert!(prod.push_raw_frame(StereoFrame {
+                left: 0.8,
+                right: 0.8,
+                epoch: u32::MAX - 1,
+            }));
+        }
+        // Current frames (u32::MAX, -0.5) — 3000 frames (~68 ms) exceeds prefill threshold.
+        for _ in 0..3_000 {
+            assert!(prod.push_raw_frame(StereoFrame {
+                left: -0.5,
+                right: -0.5,
+                epoch: u32::MAX,
+            }));
+        }
+        // Future frames (0, +0.3) — 3000 frames (~68 ms) must survive untouched.
+        for _ in 0..3_000 {
+            assert!(prod.push_raw_frame(StereoFrame {
+                left: 0.3,
+                right: 0.3,
+                epoch: 0,
+            }));
+        }
+
+        // Advance active epoch to u32::MAX: flush loop must pop only the 500 stale frames.
+        prod.set_epoch_state(u32::MAX, true);
+        let mut buf = vec![0.0_f32; 512 * 2];
+        let mut saw_current = false;
+        for _ in 0..8 {
+            core.render_interleaved_f32(&mut buf);
+            for &s in &buf {
+                assert!(
+                    s <= 1e-6,
+                    "stale (+0.8) or premature future (+0.3) sample leaked during epoch u32::MAX: {s}"
+                );
+                if (s - (-0.5)).abs() < 0.01 {
+                    saw_current = true;
+                }
+            }
+        }
+        assert!(saw_current, "expected current epoch u32::MAX (-0.5) audio to play");
+        assert_eq!(
+            prod.metrics().buffered_frames,
+            3_000,
+            "all 3000 future-epoch (0) frames must remain intact in ring buffer"
+        );
+
+        // Advance via start_epoch(), wrapping u32::MAX -> 0.
+        prod.start_epoch();
+        core.render_interleaved_f32(&mut buf);
+        assert_eq!(prod.metrics().mode, JitterMode::Playing);
+        assert!(
+            buf.iter().all(|&s| s >= -1e-6),
+            "unexpected negative sample after advancing to epoch 0"
+        );
+        assert!(
+            (buf[buf.len() - 2] - 0.3).abs() < 0.01,
+            "expected preserved epoch 0 (+0.3) audio after wraparound, got {}",
+            buf[buf.len() - 2]
+        );
     }
 }

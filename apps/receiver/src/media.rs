@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use bt_audio::{
-    AudioFormat, AudioOutputConfig, AudioPlayerStats, AudioPlayerWithBackend, CpalOutputBackend,
-    DecodeStats, OutputBackend, SbcStreamDecoder, WavWriter,
+    AudioFormat, AudioOutputConfig, AudioOutputError, AudioPlayerStats, AudioPlayerWithBackend,
+    CpalOutputBackend, DecodeStats, OutputBackend, OutputStreamState, SbcStreamDecoder, WavWriter,
 };
 use bt_core::avdtp::codec::SbcCodecInfo;
 use bt_core::avdtp::media::parse_a2dp_sbc_packet;
@@ -90,11 +90,28 @@ fn rotated_wav_path(base: &Path, format: AudioFormat, segment_index: u32) -> Pat
     }
 }
 
+/// Extracts `(fill_ms, target_ms, rate_ppm, underruns, overrun_drops, overrun_skips)`
+/// from [`AudioPlayerStats`], defaulting to zeros when no stream metrics are active.
+pub fn metrics_summary(stats: &AudioPlayerStats) -> (f64, f64, i32, u64, u64, u64) {
+    match stats.metrics {
+        Some(m) => (
+            m.fill_ms,
+            m.target_ms,
+            m.rate_ppm,
+            m.underruns,
+            m.overrun_drops,
+            m.overrun_skips,
+        ),
+        None => (0.0, 0.0, 0, 0, 0, 0),
+    }
+}
+
 /// Combined SBC decoder, optional WAV recorder, and real-time audio player.
 pub struct MediaPipelineWithBackend<B: OutputBackend> {
     decoder: SbcStreamDecoder,
     audio: AudioPlayerWithBackend<B>,
     audio_enabled: bool,
+    last_logged_audio_error: Option<AudioOutputError>,
     base_wav_path: Option<PathBuf>,
     writer: Option<WavWriter>,
     current_format: Option<AudioFormat>,
@@ -122,6 +139,7 @@ impl<B: OutputBackend> MediaPipelineWithBackend<B> {
             decoder: SbcStreamDecoder::new(),
             audio: AudioPlayerWithBackend::with_backend(AudioOutputConfig::default(), backend),
             audio_enabled,
+            last_logged_audio_error: None,
             base_wav_path: wav_path,
             writer: None,
             current_format: None,
@@ -147,6 +165,7 @@ impl<B: OutputBackend> MediaPipelineWithBackend<B> {
         self.audio_enabled = enabled;
         if !enabled {
             self.audio.on_stream_closed();
+            self.last_logged_audio_error = None;
         }
     }
 
@@ -175,6 +194,7 @@ impl<B: OutputBackend> MediaPipelineWithBackend<B> {
         }
         if let Some(format) = sbc_config_to_audio_format(config) {
             self.audio.on_stream_started(format, now_ms);
+            self.sync_audio_error_log();
         } else {
             tracing::warn!(
                 sbc = %format_sbc_config(config),
@@ -231,21 +251,30 @@ impl<B: OutputBackend> MediaPipelineWithBackend<B> {
             }
         }
 
+        if self.audio_enabled {
+            self.sync_audio_error_log();
+        }
+
         self.maybe_log_stats();
     }
 
     pub fn on_stream_suspended(&mut self, now_ms: u64) {
         self.reset_decoder_and_wav();
         self.audio.on_stream_suspended(now_ms);
+        if self.audio.stats().state == OutputStreamState::Closed {
+            self.last_logged_audio_error = None;
+        }
     }
 
     pub fn on_stream_closed(&mut self) {
         self.reset_decoder_and_wav();
         self.audio.on_stream_closed();
+        self.last_logged_audio_error = None;
     }
 
     pub fn tick(&mut self, now_ms: u64) {
         self.audio.tick(now_ms);
+        self.sync_audio_error_log();
     }
 
     pub fn finish(&mut self) {
@@ -347,23 +376,35 @@ impl<B: OutputBackend> MediaPipelineWithBackend<B> {
         }
     }
 
+    fn sync_audio_error_log(&mut self) {
+        let current = self.audio.stats().last_error;
+        if current == self.last_logged_audio_error {
+            return;
+        }
+        match &current {
+            Some(err) => {
+                tracing::warn!(error = %err, "audio output stream open/rebuild failed; will retry");
+            }
+            None => {
+                tracing::info!("audio output stream recovered");
+            }
+        }
+        self.last_logged_audio_error = current;
+    }
+
     fn maybe_log_stats(&mut self) {
         if self.packets_since_log >= MEDIA_STATS_LOG_INTERVAL {
             self.packets_since_log = 0;
             let stats = self.decoder.stats();
             let audio_stats = self.audio.stats();
-            let (jitter_fill_ms, jitter_target_ms, drift_ppm, underruns, overrun_drops, overrun_skips) =
-                match audio_stats.metrics {
-                    Some(m) => (
-                        m.fill_ms,
-                        m.target_ms,
-                        m.rate_ppm,
-                        m.underruns,
-                        m.overrun_drops,
-                        m.overrun_skips,
-                    ),
-                    None => (0.0, 0.0, 0, 0, 0, 0),
-                };
+            let (
+                jitter_fill_ms,
+                jitter_target_ms,
+                drift_ppm,
+                underruns,
+                overrun_drops,
+                overrun_skips,
+            ) = metrics_summary(&audio_stats);
             let format = match self.current_format {
                 Some(fmt) => format!("{}Hz/{}ch", fmt.sample_rate, fmt.channels),
                 None => "none".to_owned(),

@@ -53,6 +53,7 @@ pub struct AudioPlayerStats {
     pub metrics: Option<PlaybackMetrics>,
     pub xruns: u64,
     pub device_rebuilds: u64,
+    pub last_error: Option<AudioOutputError>,
 }
 
 /// Errors produced when opening or starting an output stream.
@@ -223,11 +224,7 @@ impl OutputBackend for CpalOutputBackend {
                 error_callback,
                 None,
             ),
-            other => {
-                return Err(AudioOutputError::UnsupportedOutputConfig(format!(
-                    "unsupported sample format {other:?} on device {device_name:?}"
-                )));
-            }
+            _ => unreachable!("sample format validated above"),
         }
         .map_err(|e| AudioOutputError::StreamBuild(e.to_string()))?;
 
@@ -264,6 +261,8 @@ pub struct AudioPlayerWithBackend<B: OutputBackend> {
     next_retry_at_ms: Option<u64>,
     xruns: u64,
     device_rebuilds: u64,
+    has_opened_once: bool,
+    last_error: Option<AudioOutputError>,
 }
 
 /// CoreAudio-backed [`AudioPlayerWithBackend`].
@@ -287,6 +286,8 @@ impl<B: OutputBackend> AudioPlayerWithBackend<B> {
             next_retry_at_ms: None,
             xruns: 0,
             device_rebuilds: 0,
+            has_opened_once: false,
+            last_error: None,
         }
     }
 
@@ -408,6 +409,7 @@ impl<B: OutputBackend> AudioPlayerWithBackend<B> {
             metrics: self.active.as_ref().map(|a| a.producer.metrics()),
             xruns: self.xruns.saturating_add(pending_xruns),
             device_rebuilds: self.device_rebuilds,
+            last_error: self.last_error.clone(),
         }
     }
 
@@ -434,6 +436,8 @@ impl<B: OutputBackend> AudioPlayerWithBackend<B> {
         self.desired_format = None;
         self.suspended_at_ms = None;
         self.next_retry_at_ms = None;
+        self.has_opened_once = false;
+        self.last_error = None;
     }
 
     fn open_or_rebuild(&mut self, format: AudioFormat, now_ms: u64, is_rebuild: bool) {
@@ -457,14 +461,17 @@ impl<B: OutputBackend> AudioPlayerWithBackend<B> {
                 self.state = OutputStreamState::Playing;
                 self.suspended_at_ms = None;
                 self.next_retry_at_ms = None;
-                if is_rebuild {
+                self.last_error = None;
+                if is_rebuild && self.has_opened_once {
                     self.device_rebuilds = self.device_rebuilds.saturating_add(1);
                 }
+                self.has_opened_once = true;
             }
-            Err(_err) => {
+            Err(err) => {
                 self.state = OutputStreamState::Recovering;
                 self.suspended_at_ms = None;
                 self.next_retry_at_ms = Some(now_ms.saturating_add(self.config.recovery_retry_ms));
+                self.last_error = Some(err);
             }
         }
     }
@@ -692,6 +699,10 @@ mod tests {
 
         player.tick(600);
         assert_eq!(player.stats().state, OutputStreamState::Recovering);
+        assert_eq!(
+            player.stats().last_error,
+            Some(AudioOutputError::NoDefaultOutputDevice)
+        );
         assert_eq!(mock.open_count.get(), 2);
 
         mock.set_error(None);
@@ -701,7 +712,49 @@ mod tests {
         assert_eq!(stats.state, OutputStreamState::Playing);
         assert_eq!(stats.device_name.as_deref(), Some("Headset"));
         assert_eq!(stats.device_rebuilds, 1);
+        assert_eq!(stats.last_error, None);
         assert_eq!(mock.open_count.get(), 3);
+    }
+
+    #[test]
+    fn initial_open_recovery_tracks_error_without_bumping_rebuilds_and_clears_on_close() {
+        let mock = MockState::new("Headset");
+        mock.set_error(Some(AudioOutputError::NoDefaultOutputDevice));
+        let mut player = AudioPlayerWithBackend::with_backend(
+            AudioOutputConfig::default(),
+            MockOutputBackend {
+                state: mock.clone(),
+            },
+        );
+
+        // Closed -> Recovering on initial open failure.
+        player.on_stream_started(fmt(44_100, 2), 0);
+        let stats = player.stats();
+        assert_eq!(stats.state, OutputStreamState::Recovering);
+        assert_eq!(stats.last_error, Some(AudioOutputError::NoDefaultOutputDevice));
+        assert_eq!(stats.device_rebuilds, 0);
+
+        // Recovering -> Playing when device appears later must NOT bump device_rebuilds.
+        mock.set_error(None);
+        player.tick(500);
+        let stats = player.stats();
+        assert_eq!(stats.state, OutputStreamState::Playing);
+        assert_eq!(stats.last_error, None);
+        assert_eq!(stats.device_rebuilds, 0);
+
+        // Closing after failure clears last_error as well.
+        player.on_stream_closed();
+        mock.set_error(Some(AudioOutputError::NoDefaultOutputDevice));
+        player.on_stream_started(fmt(44_100, 2), 1_000);
+        assert_eq!(
+            player.stats().last_error,
+            Some(AudioOutputError::NoDefaultOutputDevice)
+        );
+        player.on_stream_closed();
+        let closed = player.stats();
+        assert_eq!(closed.state, OutputStreamState::Closed);
+        assert_eq!(closed.last_error, None);
+        assert_eq!(closed.device_rebuilds, 0);
     }
 
     #[test]
