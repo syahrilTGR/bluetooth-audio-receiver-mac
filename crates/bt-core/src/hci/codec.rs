@@ -125,6 +125,10 @@ pub enum HciCommand {
         oob_present: u8,
         auth_req: u8,
     },
+    IoCapabilityRequestNegativeReply {
+        bd_addr: BdAddr,
+        reason: u8,
+    },
     UserConfirmationRequestReply(BdAddr),
     UserConfirmationRequestNegativeReply(BdAddr),
 }
@@ -153,6 +157,7 @@ impl HciCommand {
             Self::AuthenticationRequested(_) => 0x0411,
             Self::SetConnectionEncryption { .. } => 0x0413,
             Self::IoCapabilityRequestReply { .. } => 0x042B,
+            Self::IoCapabilityRequestNegativeReply { .. } => 0x0434,
             Self::UserConfirmationRequestReply(_) => 0x042C,
             Self::UserConfirmationRequestNegativeReply(_) => 0x042D,
         }
@@ -240,6 +245,10 @@ pub fn encode_command(cmd: &HciCommand) -> Vec<u8> {
             params.push(*io_cap);
             params.push(*oob_present);
             params.push(*auth_req);
+        }
+        HciCommand::IoCapabilityRequestNegativeReply { bd_addr, reason } => {
+            params.extend_from_slice(&bd_addr.0);
+            params.push(*reason);
         }
     }
 
@@ -698,6 +707,13 @@ mod tests {
         assert_eq!(
             encode_command(&HciCommand::UserConfirmationRequestNegativeReply(addr)),
             vec![0x2D, 0x04, 0x06, 1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(
+            encode_command(&HciCommand::IoCapabilityRequestNegativeReply {
+                bd_addr: addr,
+                reason: 0x05,
+            }),
+            vec![0x34, 0x04, 0x07, 1, 2, 3, 4, 5, 6, 0x05]
         );
     }
 

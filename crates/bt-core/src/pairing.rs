@@ -16,9 +16,12 @@ const REJECT_LIMITED_RESOURCES: u8 = 0x0D;
 const STATUS_PAGE_TIMEOUT: u8 = 0x04;
 const STATUS_AUTH_FAILURE: u8 = 0x05;
 const STATUS_PIN_OR_KEY_MISSING: u8 = 0x06;
+const OPCODE_CREATE_CONNECTION: u16 = 0x0405;
+const OPCODE_AUTHENTICATION_REQUESTED: u16 = 0x0411;
+const OPCODE_SET_CONNECTION_ENCRYPTION: u16 = 0x0413;
 const IO_CAP_NO_INPUT_NO_OUTPUT: u8 = 0x03;
 const OOB_NOT_PRESENT: u8 = 0x00;
-const AUTH_REQ_NO_MITM_DEDICATED_BONDING: u8 = 0x04;
+const AUTH_REQ_NO_MITM_GENERAL_BONDING: u8 = 0x04;
 
 /// Stored Bluetooth Classic peer record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,9 +55,19 @@ struct ActiveConnection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelAction {
+    None,
+    Pairing,
+    Forget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConnectionState {
     Idle,
-    Connecting { bd_addr: BdAddr },
+    Connecting {
+        bd_addr: BdAddr,
+        cancel_action: CancelAction,
+    },
     Connected(ActiveConnection),
 }
 
@@ -108,7 +121,10 @@ impl PairingManager {
 
         let mut actions = Vec::new();
         if let Some(addr) = self.known_last_connected() {
-            self.connection = ConnectionState::Connecting { bd_addr: addr };
+            self.connection = ConnectionState::Connecting {
+                bd_addr: addr,
+                cancel_action: CancelAction::None,
+            };
             actions.push(PairingAction::SendCommand(create_connection_cmd(addr)));
             actions.push(PairingAction::StatusChanged(format!("Reconnecting to {addr}")));
         } else {
@@ -124,11 +140,20 @@ impl PairingManager {
         self.reconnect.retries_used = 0;
 
         let mut actions = Vec::new();
-        if let ConnectionState::Connecting { bd_addr } = self.connection {
-            self.connection = ConnectionState::Idle;
-            actions.push(PairingAction::SendCommand(HciCommand::CreateConnectionCancel(
-                bd_addr,
-            )));
+        if let ConnectionState::Connecting {
+            bd_addr,
+            cancel_action,
+        } = self.connection
+        {
+            if cancel_action == CancelAction::None {
+                self.connection = ConnectionState::Connecting {
+                    bd_addr,
+                    cancel_action: CancelAction::Pairing,
+                };
+                actions.push(PairingAction::SendCommand(HciCommand::CreateConnectionCancel(
+                    bd_addr,
+                )));
+            }
         }
 
         self.pairing = PairingWindow::Open {
@@ -164,7 +189,10 @@ impl PairingManager {
             return Vec::new();
         };
 
-        self.connection = ConnectionState::Connecting { bd_addr: addr };
+        self.connection = ConnectionState::Connecting {
+            bd_addr: addr,
+            cancel_action: CancelAction::None,
+        };
         vec![
             PairingAction::SendCommand(create_connection_cmd(addr)),
             PairingAction::StatusChanged(format!("Reconnecting to {addr}")),
@@ -186,11 +214,19 @@ impl PairingManager {
                     reason: DisconnectReason::RemoteUserTerminated.to_u8(),
                 }));
             }
-            ConnectionState::Connecting { bd_addr: target } if target == bd_addr => {
-                self.connection = ConnectionState::Idle;
-                actions.push(PairingAction::SendCommand(HciCommand::CreateConnectionCancel(
-                    bd_addr,
-                )));
+            ConnectionState::Connecting {
+                bd_addr: target,
+                cancel_action,
+            } if target == bd_addr => {
+                self.connection = ConnectionState::Connecting {
+                    bd_addr: target,
+                    cancel_action: CancelAction::Forget,
+                };
+                if cancel_action == CancelAction::None {
+                    actions.push(PairingAction::SendCommand(HciCommand::CreateConnectionCancel(
+                        bd_addr,
+                    )));
+                }
             }
             _ => {}
         }
@@ -221,11 +257,21 @@ impl PairingManager {
                             bd_addr: *bd_addr,
                             io_cap: IO_CAP_NO_INPUT_NO_OUTPUT,
                             oob_present: OOB_NOT_PRESENT,
-                            auth_req: AUTH_REQ_NO_MITM_DEDICATED_BONDING,
+                            auth_req: AUTH_REQ_NO_MITM_GENERAL_BONDING,
                         },
                     )]
                 } else {
-                    Vec::new()
+                    vec![
+                        PairingAction::SendCommand(
+                            HciCommand::IoCapabilityRequestNegativeReply {
+                                bd_addr: *bd_addr,
+                                reason: STATUS_AUTH_FAILURE,
+                            },
+                        ),
+                        PairingAction::StatusChanged(format!(
+                            "Rejected pairing IO capability request from {bd_addr} (locked)"
+                        )),
+                    ]
                 }
             }
             HciEvent::UserConfirmationRequest { bd_addr, .. } => {
@@ -259,6 +305,9 @@ impl PairingManager {
                 *reason,
                 now_ms,
             ),
+            HciEvent::CommandStatus { status, opcode, .. } if *status != 0x00 => {
+                self.handle_command_status_error(*status, *opcode)
+            }
             _ => Vec::new(),
         }
     }
@@ -286,7 +335,10 @@ impl PairingManager {
                     && matches!(self.connection, ConnectionState::Idle)
                 {
                     if let Some(addr) = self.known_last_connected() {
-                        self.connection = ConnectionState::Connecting { bd_addr: addr };
+                        self.connection = ConnectionState::Connecting {
+                            bd_addr: addr,
+                            cancel_action: CancelAction::None,
+                        };
                         actions.push(PairingAction::SendCommand(create_connection_cmd(addr)));
                     }
                 }
@@ -365,6 +417,36 @@ impl PairingManager {
         }
     }
 
+    fn handle_command_status_error(&mut self, status: u8, opcode: u16) -> Vec<PairingAction> {
+        match opcode {
+            OPCODE_CREATE_CONNECTION => {
+                if matches!(self.connection, ConnectionState::Connecting { .. }) {
+                    self.connection = ConnectionState::Idle;
+                    vec![PairingAction::StatusChanged(format!(
+                        "CreateConnection failed (status 0x{status:02X})"
+                    ))]
+                } else {
+                    Vec::new()
+                }
+            }
+            OPCODE_AUTHENTICATION_REQUESTED | OPCODE_SET_CONNECTION_ENCRYPTION => {
+                let mut actions = vec![PairingAction::StatusChanged(format!(
+                    "Command 0x{opcode:04X} failed (status 0x{status:02X})"
+                ))];
+                if !self.is_pairing_open() {
+                    if let ConnectionState::Connected(conn) = self.connection {
+                        actions.push(PairingAction::SendCommand(HciCommand::Disconnect {
+                            handle: conn.handle,
+                            reason: DisconnectReason::RemoteUserTerminated.to_u8(),
+                        }));
+                    }
+                }
+                actions
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn handle_connection_complete(
         &mut self,
         status: u8,
@@ -373,9 +455,16 @@ impl PairingManager {
         encryption_enabled: bool,
         now_ms: u64,
     ) -> Vec<PairingAction> {
+        let connecting_cancel = match self.connection {
+            ConnectionState::Connecting {
+                bd_addr: target,
+                cancel_action,
+            } if target == bd_addr => Some(cancel_action),
+            _ => None,
+        };
+
         if status == 0x00 {
-            let outbound =
-                matches!(self.connection, ConnectionState::Connecting { bd_addr: target } if target == bd_addr);
+            let outbound = connecting_cancel.is_some();
             self.connection = ConnectionState::Connected(ActiveConnection {
                 handle,
                 bd_addr,
@@ -384,22 +473,42 @@ impl PairingManager {
             });
             self.reconnect = ReconnectState::default();
 
-            if outbound {
-                return vec![PairingAction::SendCommand(
+            return match connecting_cancel {
+                Some(CancelAction::Forget) => vec![
+                    PairingAction::SendCommand(HciCommand::Disconnect {
+                        handle,
+                        reason: DisconnectReason::RemoteUserTerminated.to_u8(),
+                    }),
+                    PairingAction::StatusChanged(format!(
+                        "Disconnecting forgotten device {bd_addr}"
+                    )),
+                ],
+                Some(CancelAction::Pairing) => {
+                    if self.is_known(bd_addr) {
+                        vec![PairingAction::SendCommand(
+                            HciCommand::AuthenticationRequested(handle),
+                        )]
+                    } else {
+                        vec![PairingAction::SendCommand(HciCommand::Disconnect {
+                            handle,
+                            reason: DisconnectReason::RemoteUserTerminated.to_u8(),
+                        })]
+                    }
+                }
+                Some(CancelAction::None) => vec![PairingAction::SendCommand(
                     HciCommand::AuthenticationRequested(handle),
-                )];
-            }
-            return Vec::new();
+                )],
+                None => Vec::new(),
+            };
         }
 
-        let was_connecting_target =
-            matches!(self.connection, ConnectionState::Connecting { bd_addr: target } if target == bd_addr);
-        if !was_connecting_target {
+        let Some(cancel_action) = connecting_cancel else {
             return Vec::new();
-        }
+        };
 
         self.connection = ConnectionState::Idle;
-        if status == STATUS_PAGE_TIMEOUT
+        if cancel_action == CancelAction::None
+            && status == STATUS_PAGE_TIMEOUT
             && !self.is_pairing_open()
             && !self.reconnect.suppressed
             && self.known_last_connected() == Some(bd_addr)
@@ -430,6 +539,14 @@ impl PairingManager {
         link_key: LinkKey,
         key_type: u8,
     ) -> Vec<PairingAction> {
+        let active_peer_matches = matches!(
+            self.connection,
+            ConnectionState::Connected(conn) if conn.bd_addr == bd_addr
+        );
+        if !self.is_pairing_open() && !self.is_known(bd_addr) && !active_peer_matches {
+            return Vec::new();
+        }
+
         let peer = if let Some(existing) = self.known_devices.iter_mut().find(|p| p.bd_addr == bd_addr)
         {
             existing.link_key = link_key;
@@ -488,7 +605,20 @@ impl PairingManager {
             if self.last_connected == Some(conn.bd_addr) {
                 self.last_connected = None;
             }
-            return vec![PairingAction::RemoveDevice(conn.bd_addr)];
+            let mut actions = vec![
+                PairingAction::RemoveDevice(conn.bd_addr),
+                PairingAction::StatusChanged(format!(
+                    "Authentication failed (status 0x{status:02X}); removed stored key for {}",
+                    conn.bd_addr
+                )),
+            ];
+            if !self.is_pairing_open() {
+                actions.push(PairingAction::SendCommand(HciCommand::Disconnect {
+                    handle,
+                    reason: DisconnectReason::RemoteUserTerminated.to_u8(),
+                }));
+            }
+            return actions;
         }
 
         Vec::new()
@@ -511,8 +641,8 @@ impl PairingManager {
         }
 
         conn.encrypted = enabled;
-        if enabled {
-            let bd_addr = conn.bd_addr;
+        let bd_addr = conn.bd_addr;
+        if enabled && self.is_known(bd_addr) {
             self.last_connected = Some(bd_addr);
             vec![PairingAction::SetLastConnected(bd_addr)]
         } else {
@@ -983,5 +1113,242 @@ mod tests {
                 enable: true,
             }]
         );
+    }
+
+    #[test]
+    fn command_status_error_on_create_connection_resets_connecting_to_idle() {
+        let a = peer_a();
+        let mut mgr = PairingManager::new(vec![a.clone()], Some(a.bd_addr));
+
+        let ready = mgr.on_controller_ready(0);
+        assert_eq!(commands(&ready).len(), 1);
+
+        let err = mgr.on_event(
+            &HciEvent::CommandStatus {
+                status: 0x0C,
+                num_hci_command_packets: 1,
+                opcode: 0x0405,
+            },
+            100,
+        );
+        assert!(err
+            .iter()
+            .any(|a| matches!(a, PairingAction::StatusChanged(_))));
+        assert!(commands(&err).is_empty());
+
+        // Subsequent manual reconnect must work (proves state is back to Idle, not wedged).
+        let retry = mgr.trigger_manual_reconnect(200);
+        assert_eq!(
+            commands(&retry),
+            vec![&HciCommand::CreateConnection {
+                bd_addr: a.bd_addr,
+                packet_type: 0xCC18,
+                page_scan_rep_mode: 0x02,
+                clock_offset: 0x0000,
+                allow_role_switch: 0x01,
+            }]
+        );
+    }
+
+    #[test]
+    fn command_status_error_on_auth_or_enc_disconnects_when_locked() {
+        for opcode in [0x0411u16, 0x0413u16] {
+            let a = peer_a();
+            let mut mgr = PairingManager::new(vec![a.clone()], Some(a.bd_addr));
+            let _ = mgr.on_controller_ready(0);
+            let _ = mgr.on_event(&conn_complete(0x00, 0x0042, a.bd_addr, false), 100);
+
+            let actions = mgr.on_event(
+                &HciEvent::CommandStatus {
+                    status: 0x0C,
+                    num_hci_command_packets: 1,
+                    opcode,
+                },
+                200,
+            );
+            assert!(actions
+                .iter()
+                .any(|a| matches!(a, PairingAction::StatusChanged(_))));
+            assert_eq!(
+                commands(&actions),
+                vec![&HciCommand::Disconnect {
+                    handle: ConnHandle::new(0x0042),
+                    reason: 0x13,
+                }]
+            );
+        }
+
+        // While pairing is open, emit StatusChanged without forcing disconnect.
+        let a = peer_a();
+        let mut mgr = PairingManager::new(vec![a.clone()], Some(a.bd_addr));
+        let _ = mgr.start_pairing(0);
+        let _ = mgr.on_event(&conn_complete(0x00, 0x0042, a.bd_addr, false), 100);
+        let actions = mgr.on_event(
+            &HciEvent::CommandStatus {
+                status: 0x0C,
+                num_hci_command_packets: 1,
+                opcode: 0x0411,
+            },
+            200,
+        );
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, PairingAction::StatusChanged(_))));
+        assert!(commands(&actions).is_empty());
+    }
+
+    #[test]
+    fn locked_io_capability_request_emits_negative_reply() {
+        let addr = unknown_addr();
+        let mut mgr = PairingManager::new(vec![], None);
+        let actions = mgr.on_event(&HciEvent::IoCapabilityRequest { bd_addr: addr }, 100);
+        assert_eq!(
+            commands(&actions),
+            vec![&HciCommand::IoCapabilityRequestNegativeReply {
+                bd_addr: addr,
+                reason: 0x05,
+            }]
+        );
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, PairingAction::StatusChanged(_))));
+    }
+
+    #[test]
+    fn forget_during_connecting_disconnects_if_connection_complete_wins_race() {
+        let a = peer_a();
+        let mut mgr = PairingManager::new(vec![a.clone()], Some(a.bd_addr));
+        let _ = mgr.on_controller_ready(0);
+
+        let forgot = mgr.forget_device(a.bd_addr);
+        assert!(forgot.contains(&PairingAction::RemoveDevice(a.bd_addr)));
+        assert_eq!(
+            commands(&forgot),
+            vec![&HciCommand::CreateConnectionCancel(a.bd_addr)]
+        );
+
+        // ConnectionComplete(0x00) wins the race against CreateConnectionCancel.
+        let cc = mgr.on_event(&conn_complete(0x00, 0x0055, a.bd_addr, false), 200);
+        assert_eq!(
+            commands(&cc),
+            vec![&HciCommand::Disconnect {
+                handle: ConnHandle::new(0x0055),
+                reason: 0x13,
+            }]
+        );
+
+        // DisconnectionComplete resets to Idle.
+        let _ = mgr.on_event(
+            &HciEvent::DisconnectionComplete {
+                status: 0x00,
+                handle: ConnHandle::new(0x0055),
+                reason: 0x16,
+            },
+            300,
+        );
+        assert_eq!(mgr.active_peer(), None);
+    }
+
+    #[test]
+    fn cancel_pairing_race_handles_connect_and_unknown_conn_id() {
+        // Case 1: known peer connects winning race against start_pairing's cancel.
+        let a = peer_a();
+        let mut mgr = PairingManager::new(vec![a.clone()], Some(a.bd_addr));
+        let _ = mgr.on_controller_ready(0);
+        let _ = mgr.start_pairing(100);
+
+        let cc = mgr.on_event(&conn_complete(0x00, 0x0066, a.bd_addr, false), 200);
+        assert_eq!(
+            commands(&cc),
+            vec![&HciCommand::AuthenticationRequested(ConnHandle::new(0x0066))]
+        );
+
+        // Case 2: cancel succeeds -> ConnectionComplete(0x02 Unknown Connection Identifier).
+        let mut mgr2 = PairingManager::new(vec![a.clone()], Some(a.bd_addr));
+        let _ = mgr2.on_controller_ready(0);
+        let _ = mgr2.start_pairing(100);
+        let cancel_done = mgr2.on_event(&conn_complete(0x02, 0x0000, a.bd_addr, false), 200);
+        assert!(commands(&cancel_done).is_empty());
+
+        // Cancel pairing and confirm state is cleanly Idle so manual reconnect works.
+        let _ = mgr2.cancel_pairing();
+        let reconnect = mgr2.trigger_manual_reconnect(300);
+        assert_eq!(
+            commands(&reconnect),
+            vec![&HciCommand::CreateConnection {
+                bd_addr: a.bd_addr,
+                packet_type: 0xCC18,
+                page_scan_rep_mode: 0x02,
+                clock_offset: 0x0000,
+                allow_role_switch: 0x01,
+            }]
+        );
+    }
+
+    #[test]
+    fn auth_failure_when_locked_removes_key_and_disconnects() {
+        let a = peer_a();
+        let mut mgr = PairingManager::new(vec![a.clone()], Some(a.bd_addr));
+        let _ = mgr.on_event(&conn_req(a.bd_addr), 0);
+        let _ = mgr.on_event(&conn_complete(0x00, 0x0042, a.bd_addr, false), 10);
+
+        let auth_fail = mgr.on_event(
+            &HciEvent::AuthenticationComplete {
+                status: 0x05,
+                handle: ConnHandle::new(0x0042),
+            },
+            20,
+        );
+        assert!(auth_fail.contains(&PairingAction::RemoveDevice(a.bd_addr)));
+        assert!(auth_fail
+            .iter()
+            .any(|a| matches!(a, PairingAction::StatusChanged(_))));
+        assert_eq!(
+            commands(&auth_fail),
+            vec![&HciCommand::Disconnect {
+                handle: ConnHandle::new(0x0042),
+                reason: 0x13,
+            }]
+        );
+        assert!(mgr.known_devices().is_empty());
+    }
+
+    #[test]
+    fn delayed_encryption_change_after_forget_does_not_resurrect_last_connected() {
+        let a = peer_a();
+        let mut mgr = PairingManager::new(vec![a.clone()], Some(a.bd_addr));
+        let _ = mgr.on_event(&conn_req(a.bd_addr), 0);
+        let _ = mgr.on_event(&conn_complete(0x00, 0x0042, a.bd_addr, false), 10);
+        let _ = mgr.forget_device(a.bd_addr);
+
+        let enc = mgr.on_event(
+            &HciEvent::EncryptionChange {
+                status: 0x00,
+                handle: ConnHandle::new(0x0042),
+                enabled: true,
+            },
+            20,
+        );
+        assert!(enc.is_empty());
+        assert_eq!(mgr.active_peer(), Some((ConnHandle::new(0x0042), a.bd_addr, true)));
+    }
+
+    #[test]
+    fn stray_link_key_notification_when_locked_for_unknown_peer_is_ignored() {
+        let a = peer_a();
+        let stranger = unknown_addr();
+        let mut mgr = PairingManager::new(vec![a.clone()], Some(a.bd_addr));
+
+        let notif = mgr.on_event(
+            &HciEvent::LinkKeyNotification {
+                bd_addr: stranger,
+                link_key: LinkKey([0x77; 16]),
+                key_type: 0x04,
+            },
+            100,
+        );
+        assert!(notif.is_empty());
+        assert_eq!(mgr.known_devices().len(), 1);
+        assert_eq!(mgr.known_devices()[0].bd_addr, a.bd_addr);
     }
 }

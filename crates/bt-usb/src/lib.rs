@@ -226,7 +226,7 @@ impl UsbTransport {
             .ok_or(UsbError::DeviceNotFound)?;
 
         let device = info.open().wait().map_err(|e| UsbError::Nusb(e.to_string()))?;
-        if device.active_configuration().is_err() {
+        if !matches!(device.active_configuration(), Ok(cfg) if cfg.configuration_value() == 1) {
             device
                 .set_configuration(1)
                 .wait()

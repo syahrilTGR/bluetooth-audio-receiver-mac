@@ -256,6 +256,9 @@ fn command_summary(cmd: &HciCommand) -> String {
         } => format!(
             "IoCapabilityRequestReply({bd_addr}, io_cap=0x{io_cap:02X}, oob=0x{oob_present:02X}, auth_req=0x{auth_req:02X})"
         ),
+        HciCommand::IoCapabilityRequestNegativeReply { bd_addr, reason } => {
+            format!("IoCapabilityRequestNegativeReply({bd_addr}, reason=0x{reason:02X})")
+        }
         HciCommand::UserConfirmationRequestReply(bd_addr) => {
             format!("UserConfirmationRequestReply({bd_addr})")
         }
@@ -363,6 +366,20 @@ fn spawn_stdin_reader() -> mpsc::Receiver<StdinEvent> {
     rx
 }
 
+fn persist_store_action(
+    store_data: &mut StoreData,
+    action: &PairingAction,
+    save_fn: impl FnOnce(&StoreData) -> Result<(), String>,
+) -> Result<bool, String> {
+    let mut candidate = store_data.clone();
+    if !apply_store_action(&mut candidate, action) {
+        return Ok(false);
+    }
+    save_fn(&candidate)?;
+    *store_data = candidate;
+    Ok(true)
+}
+
 fn execute_actions(
     actions: Vec<PairingAction>,
     usb: &UsbTransport,
@@ -374,18 +391,16 @@ fn execute_actions(
             PairingAction::SendCommand(cmd) => match send_hci_command(usb, cmd) {
                 Ok(Flow::Continue) => {}
                 Ok(Flow::ExitClean) => return Flow::ExitClean,
-                Err(err) => tracing::error!("{err}"),
+                Err(err) => {
+                    tracing::error!("{err}");
+                    return Flow::ExitClean;
+                }
             },
             PairingAction::PersistDevice { peer, .. } => {
-                if apply_store_action(store_data, &action) {
-                    if let Err(err) = store.save(store_data) {
-                        tracing::error!(
-                            error = %err,
-                            path = %store.path().display(),
-                            bd_addr = %peer.bd_addr,
-                            "failed to persist paired device"
-                        );
-                    } else {
+                match persist_store_action(store_data, &action, |d| {
+                    store.save(d).map_err(|e| e.to_string())
+                }) {
+                    Ok(true) => {
                         tracing::info!(
                             bd_addr = %peer.bd_addr,
                             key_type = peer.key_type,
@@ -393,36 +408,49 @@ fn execute_actions(
                             "saved paired device (link key redacted)"
                         );
                     }
-                }
-            }
-            PairingAction::RemoveDevice(bd_addr) => {
-                if apply_store_action(store_data, &action) {
-                    if let Err(err) = store.save(store_data) {
+                    Ok(false) => {}
+                    Err(err) => {
                         tracing::error!(
                             error = %err,
                             path = %store.path().display(),
-                            bd_addr = %bd_addr,
-                            "failed to update store after removing device"
+                            bd_addr = %peer.bd_addr,
+                            "failed to persist paired device"
                         );
-                    } else {
+                    }
+                }
+            }
+            PairingAction::RemoveDevice(bd_addr) => {
+                match persist_store_action(store_data, &action, |d| {
+                    store.save(d).map_err(|e| e.to_string())
+                }) {
+                    Ok(true) => {
                         tracing::info!(
                             bd_addr = %bd_addr,
                             path = %store.path().display(),
                             "removed paired device from store"
                         );
                     }
-                }
-            }
-            PairingAction::SetLastConnected(bd_addr) => {
-                if apply_store_action(store_data, &action) {
-                    if let Err(err) = store.save(store_data) {
+                    Ok(false) => {}
+                    Err(err) => {
                         tracing::error!(
                             error = %err,
                             path = %store.path().display(),
                             bd_addr = %bd_addr,
-                            "failed to persist last_connected device"
+                            "failed to update store after removing device"
                         );
                     }
+                }
+            }
+            PairingAction::SetLastConnected(bd_addr) => {
+                if let Err(err) = persist_store_action(store_data, &action, |d| {
+                    store.save(d).map_err(|e| e.to_string())
+                }) {
+                    tracing::error!(
+                        error = %err,
+                        path = %store.path().display(),
+                        bd_addr = %bd_addr,
+                        "failed to persist last_connected device"
+                    );
                 }
             }
             PairingAction::StatusChanged(msg) => {
@@ -749,7 +777,7 @@ fn run() -> Result<(), String> {
                         if let Some((_, bd_addr, _)) = pairing.active_peer() {
                             tracing::info!(
                                 %bd_addr,
-                                "already connected to a peer; v1 is single-device — disconnect from the phone or run `forget` first"
+                                "already connected to a peer; v1 is single-device — disconnect from the phone to keep its pairing, or run `forget` to delete the stored link key (requires re-pairing later)"
                             );
                         } else {
                             let actions = pairing.start_pairing(now_ms(start));
@@ -1040,5 +1068,45 @@ mod tests {
             Ok(addr_b)
         );
         assert!(resolve_forget_target(&[peer_a], Some(addr_b)).is_err());
+    }
+
+    #[test]
+    fn persist_store_action_does_not_mutate_memory_when_save_fails() {
+        let mut data = sample_store();
+        let original = data.clone();
+        let addr_b = BdAddr::from_str_colon(ADDR_B).unwrap();
+        let action = PairingAction::PersistDevice {
+            peer: PeerRecord {
+                bd_addr: addr_b,
+                link_key: LinkKey::from_hex(KEY_B).unwrap(),
+                key_type: 0x04,
+                name: Some("Second".to_owned()),
+            },
+            set_last_connected: true,
+        };
+
+        let err = persist_store_action(&mut data, &action, |_candidate| {
+            Err("simulated disk full".to_owned())
+        });
+        assert!(err.is_err());
+        assert_eq!(data, original);
+
+        let ok = persist_store_action(&mut data, &action, |_candidate| Ok(()));
+        assert_eq!(ok, Ok(true));
+        assert_eq!(data.devices.len(), 2);
+        assert_eq!(data.last_connected.as_deref(), Some(ADDR_B));
+    }
+
+    #[test]
+    fn command_summary_formats_io_cap_negative_reply() {
+        let addr = BdAddr::from_str_colon(ADDR_A).unwrap();
+        let summary = command_summary(&HciCommand::IoCapabilityRequestNegativeReply {
+            bd_addr: addr,
+            reason: 0x05,
+        });
+        assert_eq!(
+            summary,
+            "IoCapabilityRequestNegativeReply(AA:BB:CC:DD:EE:01, reason=0x05)"
+        );
     }
 }
