@@ -220,7 +220,7 @@ Urutan inisialisasi (bebas perintah terlarang klon CSR):
 
 ### 5.8 Aplikasi Menu Bar & Packaging (M5)
 - Main thread menjalankan event loop `winit` + `tray-icon` (syarat macOS).
-- Packaging sebagai bundle `.app` dengan `LSUIElement = true` (tanpa ikon Dock), *ad-hoc signed*, dipasang di **`~/Applications/Syahril Mac Receiver.app`** (volume APFS user-space, tanpa `sudo`, bukan di `/Volumes/Data Shared/` exFAT), dengan `CFBundleIdentifier = local.syahril.bt-audio-receiver`.
+- Packaging sebagai bundle `.app` dengan `LSUIElement = true` (tanpa ikon Dock), *ad-hoc signed*, dipasang di **`~/Applications/BT Audio Receiver SYH.app`** (volume APFS user-space, tanpa `sudo`, bukan di `/Volumes/Data Shared/` exFAT), dengan `CFBundleIdentifier = local.syahril.bt-audio-receiver`.
 - **Login Item (usulan agent):** jalankan otomatis saat login menggunakan plist user-space di `~/Library/LaunchAgents/local.syahril.bt-audio-receiver.plist` (lebih dapat diprediksi untuk bundle `.app` *ad-hoc signed* dibandingkan `SMAppService`) `[perilaku LaunchAgents & toggle in-app di macOS 26.7.3 belum terverifikasi — diuji di M5]`.
 - Secara desain akses USB via IOKit (`nusb`) tidak membutuhkan izin TCC Bluetooth, tetapi perilaku izin USB dan Login Item pada macOS 26.7.3 `[belum terverifikasi]` dan akan diuji pada M5.
 - Sketsa menu bar minimal:
@@ -260,7 +260,7 @@ Keempat keputusan produk berikut sudah dikunci oleh Syahril:
 
 1. **Nama perangkat Bluetooth, nama app, & bundle ID:**
    - Bluetooth local name / EIR: **`Syahril Mac Receiver`**
-   - Nama app: **`Syahril Mac Receiver.app`**
+   - Nama app: **`BT Audio Receiver SYH.app`**
    - Bundle ID: **`local.syahril.bt-audio-receiver`**
    - Path `DeviceStore`: `~/Library/Application Support/local.syahril.bt-audio-receiver/devices.json`
 2. **Posisi AVRCP (M6 — volume absolut & play/pause):** **belakangan (pasca M5)**. v1 fokus pada A2DP codec SBC; tombol volume HP tetap berfungsi lewat gain software Android.
@@ -280,7 +280,7 @@ Keempat keputusan produk berikut sudah dikunci oleh Syahril:
 - Kebijakan **single-device aktif** di v1 (tolak koneksi perangkat kedua dengan reason `0x0D` saat 1 perangkat aktif; skema `devices.json` tetap array dengan field top-level `last_connected`).
 - Menyertakan **resampler fraksional + kompensasi clock drift** dan **listener CoreAudio `kAudioHardwarePropertyDefaultOutputDevice`**.
 - Penyimpanan link key di `~/Library/Application Support/local.syahril.bt-audio-receiver/devices.json` (`0700` dir, `0600` file, tulis atomik).
-- Lokasi instalasi bundle `.app` di **`~/Applications/Syahril Mac Receiver.app`** (APFS, tanpa `sudo`) dan mekanisme Login Item berbasis `~/Library/LaunchAgents/local.syahril.bt-audio-receiver.plist`.
+- Lokasi instalasi bundle `.app` di **`~/Applications/BT Audio Receiver SYH.app`** (APFS, tanpa `sudo`) dan mekanisme Login Item berbasis `~/Library/LaunchAgents/local.syahril.bt-audio-receiver.plist`.
 - Deteksi endpoint USB dinamis + penerapan 5 quirk CSR8510 (`0x8891` / `0x22bb`).
 
 ### Diserahkan ke Builder (Implementation Plan)

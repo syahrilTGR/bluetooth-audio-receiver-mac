@@ -321,7 +321,7 @@ impl InstanceLock {
                     });
                     if holder_alive {
                         return Err(format!(
-                            "Syahril Mac Receiver sudah berjalan (pid {}); kopi kedua ditolak",
+                            "BT Audio Receiver SYH sudah berjalan (pid {}); kopi kedua ditolak",
                             holder_pid.unwrap_or_default()
                         ));
                     }

@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const LAUNCH_AGENT_LABEL: &str = "local.syahril.bt-audio-receiver";
-pub const APP_BUNDLE_NAME: &str = "Syahril Mac Receiver.app";
+pub const APP_BUNDLE_NAME: &str = "BT Audio Receiver SYH.app";
 pub const APP_EXECUTABLE_NAME: &str = "syahril-mac-receiver";
 
 fn home_dir() -> Result<PathBuf, String> {
@@ -155,12 +155,12 @@ mod tests {
         let manager = LaunchAgentManager::new(plist_path.clone());
 
         let exe = Path::new(
-            "/Users/Test User/Applications/Syahril Mac Receiver.app/Contents/MacOS/syahril-mac-receiver",
+            "/Users/Test User/Applications/BT Audio Receiver SYH.app/Contents/MacOS/syahril-mac-receiver",
         );
         let log = Path::new("/Users/Test User/Library/Logs/a&b.log");
         let rendered = render_launch_agent_plist(exe, log);
         assert!(rendered.contains("<string>local.syahril.bt-audio-receiver</string>"));
-        assert!(rendered.contains("Syahril Mac Receiver.app/Contents/MacOS/syahril-mac-receiver"));
+        assert!(rendered.contains("BT Audio Receiver SYH.app/Contents/MacOS/syahril-mac-receiver"));
         assert!(rendered.contains("a&amp;b.log"));
         assert!(rendered.contains("<key>RunAtLoad</key>"));
         assert!(rendered.contains("<key>KeepAlive</key>"));

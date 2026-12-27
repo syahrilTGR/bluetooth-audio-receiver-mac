@@ -1,6 +1,6 @@
 # Referensi, Kutipan Sumber, dan Dependency
 
-Dokumen ini mencatat seluruh repositori, spesifikasi, dan crate Rust yang menjadi rujukan riset maupun dependency project **Syahril Mac Receiver** (`local.syahril.bt-audio-receiver`).
+Dokumen ini mencatat seluruh repositori, spesifikasi, dan crate Rust yang menjadi rujukan riset maupun dependency project **BT Audio Receiver SYH** (`local.syahril.bt-audio-receiver`).
 
 ## Aturan Clean-Room & Atribusi
 

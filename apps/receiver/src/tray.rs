@@ -38,70 +38,78 @@ pub fn icon_state_for(snapshot: &UiSnapshot) -> TrayIconState {
     }
 }
 
-/// 22x22 RGBA template icon drawn in pure Rust: black RGB, shape in alpha.
-/// Headphone silhouette; `Unplugged` adds a diagonal slash, `Active` adds
-/// sound arcs on both sides.
+/// 44x44 RGBA template icon (22pt @2x retina) drawn in pure Rust: black
+/// RGB, shape in alpha, 4x4 supersampled anti-aliasing. Motif: Bluetooth
+/// rune; `Active` adds sound arcs on the right, `Unplugged` adds a slash.
+/// The same geometry is mirrored in scripts/generate-app-icon.py for the
+/// bundle AppIcon.icns.
 pub fn render_template_icon_rgba(state: TrayIconState) -> (Vec<u8>, u32, u32) {
-    const SIZE: i32 = 22;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    let mut set = |x: i32, y: i32, alpha: u8| {
-        if (0..SIZE).contains(&x) && (0..SIZE).contains(&y) {
-            let idx = ((y * SIZE + x) * 4) as usize;
-            rgba[idx + 3] = rgba[idx + 3].max(alpha);
+    const SIZE: usize = 44;
+    const SS: usize = 4; // supersamples per axis
+
+    fn dist_to_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+        let (dx, dy) = (bx - ax, by - ay);
+        let len_sq = dx * dx + dy * dy;
+        let t = if len_sq == 0.0 {
+            0.0
+        } else {
+            ((px - ax) * dx + (py - ay) * dy) / len_sq
+        }
+        .clamp(0.0, 1.0);
+        let (cx, cy) = (ax + t * dx, ay + t * dy);
+        ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt()
+    }
+
+    // Bluetooth rune strokes (spine + two bows) in 44x44 space.
+    const RUNE: [(f64, f64, f64, f64); 5] = [
+        (14.0, 7.0, 14.0, 37.0),  // spine
+        (14.0, 7.0, 26.0, 14.5), // upper bow top
+        (26.0, 14.5, 14.0, 22.0),
+        (14.0, 22.0, 26.0, 29.5), // lower bow
+        (26.0, 29.5, 14.0, 37.0),
+    ];
+    const RUNE_HALF_WIDTH: f64 = 1.9;
+
+    let covered = |x: f64, y: f64| -> bool {
+        if RUNE
+            .iter()
+            .any(|&(ax, ay, bx, by)| dist_to_segment(x, y, ax, ay, bx, by) <= RUNE_HALF_WIDTH)
+        {
+            return true;
+        }
+        match state {
+            TrayIconState::Ready => false,
+            TrayIconState::Active => {
+                // Two sound arcs opening right, centered on the rune waist.
+                let (cx, cy) = (27.0, 22.0);
+                let dist = ((x - cx) * (x - cx) + (y - cy) * (y - cy)).sqrt();
+                let angle = (y - cy).atan2(x - cx).abs();
+                angle <= 0.95
+                    && ((dist - 6.0).abs() <= 1.5 || (dist - 11.0).abs() <= 1.5)
+            }
+            TrayIconState::Unplugged => {
+                dist_to_segment(x, y, 6.0, 38.0, 38.0, 6.0) <= 2.0
+            }
         }
     };
 
-    // Headband: arc over the top (center 10.5,11 radius 7.5, upper half).
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f64 - 10.5;
-            let dy = y as f64 - 11.0;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dy <= 1.0 && (6.6..=8.4).contains(&dist) {
-                set(x, y, 255);
-            }
-        }
-    }
-    // Ear cups: rounded rects on both sides.
-    for y in 10..=17 {
-        for x in 2..=5 {
-            set(x, y, 255);
-        }
-        for x in 16..=19 {
-            set(x, y, 255);
-        }
-    }
-    // Soften cup corners.
-    set(2, 10, 0);
-    set(5, 10, 0);
-    set(16, 10, 0);
-    set(19, 10, 0);
-
-    match state {
-        TrayIconState::Ready => {}
-        TrayIconState::Active => {
-            // Sound arcs outside the cups.
-            for y in 0..SIZE {
-                for x in 0..SIZE {
-                    let dx = x as f64 - 10.5;
-                    let dy = y as f64 - 13.5;
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    if (9.8..=10.6).contains(&dist) && dy.abs() <= 4.5 {
-                        set(x, y, 255);
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    for py in 0..SIZE {
+        for px in 0..SIZE {
+            let mut hits = 0usize;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let x = px as f64 + (sx as f64 + 0.5) / SS as f64;
+                    let y = py as f64 + (sy as f64 + 0.5) / SS as f64;
+                    if covered(x, y) {
+                        hits += 1;
                     }
                 }
             }
-        }
-        TrayIconState::Unplugged => {
-            // Diagonal slash.
-            for i in 0..SIZE {
-                for t in -1..=1 {
-                    set(i, i + t, 255);
-                }
-            }
+            let alpha = (hits * 255 / (SS * SS)) as u8;
+            rgba[(py * SIZE + px) * 4 + 3] = alpha;
         }
     }
-
     (rgba, SIZE as u32, SIZE as u32)
 }
 
@@ -320,7 +328,7 @@ impl ApplicationHandler<TrayUserEvent> for TrayApp {
         let icon = Icon::from_rgba(rgba, w, h).ok();
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(self.build_menu()))
-            .with_tooltip("Syahril Mac Receiver");
+            .with_tooltip("BT Audio Receiver SYH");
         let tray = match icon {
             Some(icon) => tray.with_icon_templated(icon),
             None => tray,
@@ -426,8 +434,13 @@ mod tests {
             TrayIconState::Active,
         ] {
             let (rgba, w, h) = render_template_icon_rgba(state);
-            assert_eq!((w, h), (22, 22));
-            assert_eq!(rgba.len(), 22 * 22 * 4);
+            // 44x44 = 22pt @2x retina; tray-icon scales to menu bar height.
+            assert_eq!((w, h), (44, 44));
+            assert_eq!(rgba.len(), 44 * 44 * 4);
+            // Corners stay transparent; shape is anti-aliased (some
+            // partial-alpha edge pixels, not a hard binary mask).
+            assert_eq!(rgba[3], 0);
+            assert!(rgba.chunks(4).any(|px| px[3] > 0 && px[3] < 255));
             assert!(rgba.chunks(4).any(|px| px[3] > 0));
             // Template icon: black RGB everywhere, shape carried by alpha.
             assert!(rgba
