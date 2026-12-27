@@ -34,25 +34,30 @@ const MEDIA_STATS_LOG_INTERVAL: u64 = 100;
 /// Tracks whether the active ACL connection was initiated outbound by this host.
 #[derive(Debug, Default)]
 struct ActiveConnTracker {
-    pending_outbound: bool,
+    pending_outbound: Option<BdAddr>,
     active: Option<(ConnHandle, bool)>,
 }
 
 impl ActiveConnTracker {
     fn on_command_sent(&mut self, cmd: &HciCommand) {
-        if matches!(cmd, HciCommand::CreateConnection { .. }) {
-            self.pending_outbound = true;
+        if let HciCommand::CreateConnection { bd_addr, .. } = cmd {
+            self.pending_outbound = Some(*bd_addr);
         }
     }
 
     fn on_command_status_error(&mut self, opcode: u16) {
         if opcode == OPCODE_CREATE_CONNECTION {
-            self.pending_outbound = false;
+            self.pending_outbound = None;
         }
     }
 
-    fn on_connection_complete(&mut self, status: u8, handle: ConnHandle) {
-        let outbound = std::mem::take(&mut self.pending_outbound);
+    fn on_connection_complete(&mut self, status: u8, handle: ConnHandle, bd_addr: BdAddr) {
+        let outbound = if self.pending_outbound == Some(bd_addr) {
+            self.pending_outbound = None;
+            true
+        } else {
+            false
+        };
         if status == 0x00 {
             self.active = Some((ConnHandle::new(handle.raw()), outbound));
         }
@@ -1593,10 +1598,11 @@ fn run(args: CliArgs) -> Result<(), String> {
                         HciEvent::ConnectionComplete {
                             status,
                             handle,
+                            bd_addr,
                             encryption_enabled,
                             ..
                         } => {
-                            active_conn.on_connection_complete(*status, *handle);
+                            active_conn.on_connection_complete(*status, *handle, *bd_addr);
                             if *status == 0x00 && *encryption_enabled {
                                 l2cap_actions
                                     .extend(l2cap.on_encryption_change(*handle, 0x00, true));
@@ -2878,5 +2884,37 @@ mod tests {
         assert_eq!((rate1_after, ch1_after, data1_after), (44_100, 2, data1));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn active_conn_tracker_keys_pending_outbound_by_bd_addr() {
+        let addr_a = BdAddr::from_str_colon(ADDR_A).unwrap();
+        let addr_b = BdAddr::from_str_colon(ADDR_B).unwrap();
+        let handle_a = ConnHandle::new(0x0042);
+        let handle_b = ConnHandle::new(0x0043);
+
+        let mut tracker = ActiveConnTracker::default();
+        tracker.on_command_sent(&HciCommand::CreateConnection {
+            bd_addr: addr_a,
+            packet_type: 0xCC18,
+            page_scan_rep_mode: 0x02,
+            clock_offset: 0x0000,
+            allow_role_switch: 0x01,
+        });
+        assert_eq!(tracker.pending_outbound, Some(addr_a));
+
+        // Rejected inbound connection attempt from unknown peer B must NOT clear pending_outbound(A).
+        tracker.on_connection_complete(0x0D, handle_b, addr_b);
+        assert_eq!(tracker.pending_outbound, Some(addr_a));
+
+        // Outbound ConnectionComplete(A) clears pending_outbound and classifies as outbound.
+        tracker.on_connection_complete(0x00, handle_a, addr_a);
+        assert_eq!(tracker.pending_outbound, None);
+        assert!(tracker.is_outbound(handle_a));
+
+        // Inbound ConnectionComplete(B) classifies as NOT outbound.
+        tracker.on_connection_complete(0x00, handle_b, addr_b);
+        assert!(!tracker.is_outbound(handle_b));
+        assert!(!tracker.is_outbound(handle_a));
     }
 }
