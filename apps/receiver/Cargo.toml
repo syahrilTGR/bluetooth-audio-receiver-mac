@@ -1,0 +1,12 @@
+[package]
+name = "receiver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bt-core.workspace = true
+bt-store.workspace = true
+bt-usb.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

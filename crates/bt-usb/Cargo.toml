@@ -1,0 +1,11 @@
+[package]
+name = "bt-usb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bt-core.workspace = true
+nusb.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
