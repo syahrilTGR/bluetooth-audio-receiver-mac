@@ -2,7 +2,7 @@
 
 Kext tanpa kode biner (*codeless*, hanya `Contents/Info.plist`) untuk menyembunyikan dongle klon CSR8510 (`0a12:0001`, `bcdDevice 0x8891` / `34961`) dari `bluetoothd` macOS agar tidak bentrok dengan Bluetooth internal Intel (`0x8087:0x0A2B`).
 
-> **Status uji:** logika filter `bluetoothd` dan matching `bt-usb` sudah terverifikasi, tetapi apakah `AppleUSBHostMergeProperties` berhasil menimpa properti eksisting `bDeviceClass` pada `IOUSBHostDevice` di macOS 26.7.3 `[belum terverifikasi]` sampai diuji setelah reboot.
+> **Status uji: Terverifikasi di macOS 26.7.3 (28 Des 2026).** Kext terpasang di EFI dan aktif pasca-reboot: IOKit melaporkan `"bDeviceClass" = 254` untuk CSR8510 sehingga `bluetoothd` melewatinya, Bluetooth internal Intel tetap `State: On` dengan `bluetoothExternalDongleFailed = %00`, dan `nusb`/`bt-usb` tetap membuka dongle `0a12:0001` normal (terbukti di verifikasi live M4).
 
 ## Tujuan & Mekanisme
 

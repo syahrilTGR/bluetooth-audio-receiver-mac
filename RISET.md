@@ -165,3 +165,28 @@ mustahil secara umum. Tapi PSM AVDTP bisa saja diperlakukan khusus.
 - Chromium `bluetooth_socket_mac.mm` (pola registrasi service SDP + verifikasi
   PSM di macOS), blueutil (API privat discoverable), btkb (preseden PSM tetap).
 - Crate: `objc2-io-bluetooth`, `cpal`, `bt-classic-stack` (cadangan HCI).
+
+## Temuan implementasi M1–M5 (28 Des 2026)
+
+- **Akar masalah koeksistensi BT internal:** `bluetoothd`
+  (`bm3_usb::Found_USB_Dongle`) hanya meloloskan dongle USB dengan
+  `bDeviceClass` `0xE0`/`0xEF`/`0xFF`. CSR8510 (`0xE0`) menimpa kandidat
+  `THIRD_PARTY_DONGLE` milik Intel internal, inisialisasi Apple HCI ke
+  klon gagal, lalu `bluetoothExternalDongleFailed = %01` mematikan BT
+  internal. Solusi terverifikasi: kext codeless
+  `CSR8510HideFromBT.kext` menyuntikkan `bDeviceClass = 254` khusus
+  `0a12:0001`/`bcdDevice 0x8891`; `bluetoothd` melewatinya, BT internal
+  tetap `State: On` (`%00`), `nusb` tetap bisa membuka dongle.
+- **Fallback AVDTP initiator wajib di Redmi Note 14:** setelah
+  `Create_Connection` aktif + enkripsi, HP tidak membuka L2CAP PSM
+  `0x0019` sendiri; sink harus membuka channel dan menjalankan
+  Discover → GetAllCapabilities → SetConfiguration → Open setelah jeda
+  ~2.000 ms.
+- **Cold-start backlog CoreAudio:** render pertama bisa membawa
+  backlog ~143 ms; transisi Buffering → Playing memangkas ke target
+  60 ms saat gain nol (tanpa klik), dan integral PI dibekukan saat
+  error > 20 ms (conditional integration, clamp ±1000 ppm) agar tidak
+  windup/overshoot.
+- **Sleep assertion:** stream `cpal` yang dibiarkan terbuka menahan
+  assertion sleep `coreaudiod`; pola `SuspendedWarm` 3 dtk → `Closed`
+  melepasnya (terverifikasi `pmset -g assertions` bersih).

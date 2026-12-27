@@ -158,3 +158,30 @@ saja), GUI selain menu bar.
   diiklankan; apakah M6 AVRCP masuk scope awal atau belakangan.
   Keputusan teknis yang diserahkan ke builder: pilihan crate decoder
   SBC, struktur crate/workspace, detail threading, strategi tes.
+
+## Status implementasi (28 Des 2026)
+
+M0–M5 selesai dan terverifikasi hardware dengan Redmi Note 14
+(`AA:BB:CC:DD:EE:FF`), kecuali uji fisik yang dicatat di plan M5:
+
+- M1: HCI + locked pairing SSP Just Works + auto-reconnect aktif +
+  `DeviceStore` APFS `0600` + transport `nusb`.
+- M2: L2CAP Basic Mode + SDP server Audio Sink `0x110B` / A2DP v1.3.
+- M3: AVDTP v1.3 acceptor + fallback initiator 2.000 ms (terbukti wajib
+  di Redmi Note 14), RTP/SBC, decoder `bt-classic-sbc 0.0.6`, WAV.
+- M4: ring buffer SPSC lock-free, jitter adaptif 60–100 ms + PI drift,
+  resampler cubic Hermite, `cpal` CoreAudio default output,
+  `SuspendedWarm` 3 dtk → `Closed` (melepas assertion sleep
+  `coreaudiod`, terverifikasi via `pmset -g assertions`).
+- M5: polish audio (cold-start backlog trim + PI anti-windup), hotplug
+  supervisor `nusb::watch_devices()` (settle 250 ms, retry sleep/wake
+  2 dtk), aplikasi menu bar `winit` + `tray-icon` (pairing mode 60 dtk,
+  Hapus Perangkat Tersimpan, toggle Login Item LaunchAgent), mode
+  `--cli`, dan packaging `scripts/package-macos-app.sh` →
+  `~/Applications/Syahril Mac Receiver.app` (`LSUIElement`, ad-hoc
+  signed). Log menu bar: `~/Library/Logs/local.syahril.bt-audio-receiver.log`.
+- Koeksistensi BT internal Intel vs CSR8510 selesai via kext codeless
+  `contrib/CSR8510HideFromBT.kext` (terverifikasi, lihat
+  `contrib/README.md`).
+- Berikutnya M6 (pasca v1): AVRCP absolute volume + play/pause,
+  evaluasi AAC.
