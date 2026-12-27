@@ -4,14 +4,14 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bt_core::hci::codec::{
-    decode_event, encode_command, AclHeader, HciCommand, HciEvent, DEFAULT_COD,
-};
+use bt_core::hci::codec::{decode_event, encode_command, HciCommand, HciEvent, DEFAULT_COD};
 use bt_core::hci::controller::{
-    AclTxQueue, ControllerInfo, ControllerInit, HciCmdQueue, InitStatus,
+    AclRxReassembler, AclTxQueue, ControllerInfo, ControllerInit, HciCmdQueue, InitStatus,
 };
+use bt_core::l2cap::{L2capAction, L2capManager, PSM_AVDTP, PSM_SDP};
 use bt_core::pairing::{PairingAction, PairingManager, PeerRecord};
-use bt_core::types::{BdAddr, DisconnectReason, LinkKey};
+use bt_core::sdp::SdpServer;
+use bt_core::types::{BdAddr, ConnHandle, DisconnectReason, LinkKey};
 use bt_store::{default_store_path, DeviceStore, StoreData, StoredDevice};
 use bt_usb::{UsbError, UsbRxPacket, UsbTransport};
 use tracing_subscriber::EnvFilter;
@@ -20,6 +20,140 @@ const LOCAL_NAME: &str = "Syahril Mac Receiver";
 const SUPPORTED_STORE_VERSION: u32 = 1;
 const RX_POLL_TIMEOUT: Duration = Duration::from_millis(250);
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
+const AVDTP_HEX_PREFIX_LEN: usize = 32;
+const OPCODE_AUTHENTICATION_REQUESTED: u16 = 0x0411;
+const OPCODE_SET_CONNECTION_ENCRYPTION: u16 = 0x0413;
+
+/// Tracks in-flight link authentication/encryption so `L2capAction::RequestEncryption`
+/// deduplicates against outbound `PairingManager` auth and triggers `SetConnectionEncryption`
+/// for inbound connections (where `PairingManager::handle_auth_complete` stays silent).
+#[derive(Debug, Default)]
+struct AuthCoordinator {
+    auth_in_flight: Option<ConnHandle>,
+    l2cap_requested_auth: Option<ConnHandle>,
+}
+
+impl AuthCoordinator {
+    fn on_command_sent(&mut self, cmd: &HciCommand) {
+        match cmd {
+            HciCommand::AuthenticationRequested(handle)
+            | HciCommand::SetConnectionEncryption {
+                handle,
+                enable: true,
+            } => {
+                self.auth_in_flight = Some(ConnHandle::new(handle.raw()));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_l2cap_request_encryption(
+        &mut self,
+        handle: ConnHandle,
+        l2cap: &L2capManager,
+        pairing: &PairingManager,
+    ) -> Option<HciCommand> {
+        let norm = ConnHandle::new(handle.raw());
+        if l2cap.is_encrypted(norm) {
+            return None;
+        }
+        let matches_active = pairing
+            .active_peer()
+            .is_some_and(|(active, _, _)| ConnHandle::new(active.raw()) == norm);
+        if !matches_active || self.auth_in_flight == Some(norm) {
+            return None;
+        }
+        self.auth_in_flight = Some(norm);
+        self.l2cap_requested_auth = Some(norm);
+        Some(HciCommand::AuthenticationRequested(norm))
+    }
+
+    fn on_authentication_complete(
+        &mut self,
+        status: u8,
+        handle: ConnHandle,
+        l2cap_encrypted: bool,
+    ) -> Option<HciCommand> {
+        let norm = ConnHandle::new(handle.raw());
+        if self.auth_in_flight == Some(norm) {
+            self.auth_in_flight = None;
+        }
+        let l2cap_initiated = self.l2cap_requested_auth == Some(norm);
+        if l2cap_initiated {
+            self.l2cap_requested_auth = None;
+        }
+        if status == 0x00 && l2cap_initiated && !l2cap_encrypted {
+            Some(HciCommand::SetConnectionEncryption {
+                handle: norm,
+                enable: true,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn on_encryption_change(&mut self, handle: ConnHandle) {
+        let norm = ConnHandle::new(handle.raw());
+        if self.auth_in_flight == Some(norm) {
+            self.auth_in_flight = None;
+        }
+        if self.l2cap_requested_auth == Some(norm) {
+            self.l2cap_requested_auth = None;
+        }
+    }
+
+    fn on_disconnect(&mut self, handle: ConnHandle) {
+        self.on_encryption_change(handle);
+    }
+
+    fn on_command_status_error(&mut self, opcode: u16) {
+        if opcode == OPCODE_AUTHENTICATION_REQUESTED || opcode == OPCODE_SET_CONNECTION_ENCRYPTION {
+            self.auth_in_flight = None;
+            self.l2cap_requested_auth = None;
+        }
+    }
+}
+
+fn format_hex_prefix(bytes: &[u8], max_bytes: usize) -> String {
+    bytes
+        .iter()
+        .take(max_bytes)
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn handle_sdp_channel_data(
+    l2cap: &L2capManager,
+    sdp: &SdpServer,
+    acl_tx: &mut AclTxQueue,
+    handle: ConnHandle,
+    local_cid: u16,
+    peer_mtu: u16,
+    payload: &[u8],
+) -> bool {
+    let resp = sdp.handle_pdu(payload, peer_mtu);
+    if let Some(wrapped) = l2cap.send_channel_data(handle, local_cid, &resp) {
+        acl_tx.enqueue_l2cap_pdu(handle, &wrapped);
+        true
+    } else {
+        false
+    }
+}
+
+fn handle_acl_disconnect(
+    handle: ConnHandle,
+    auth: &mut AuthCoordinator,
+    acl_tx: &mut AclTxQueue,
+    acl_rx: &mut AclRxReassembler,
+    l2cap: &mut L2capManager,
+) -> Vec<L2capAction> {
+    let norm = ConnHandle::new(handle.raw());
+    auth.on_disconnect(norm);
+    acl_tx.on_disconnect(norm);
+    acl_rx.on_disconnect(norm);
+    l2cap.on_disconnect(norm)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliCommand {
@@ -396,9 +530,140 @@ fn drain_cmd_queue(cmd_queue: &mut HciCmdQueue, usb: &UsbTransport) -> Flow {
     Flow::Continue
 }
 
+fn drain_acl_tx(acl_tx: &mut AclTxQueue, usb: &UsbTransport) -> Flow {
+    while let Some(frag) = acl_tx.poll_tx() {
+        match usb.send_acl(&frag) {
+            Ok(()) => {}
+            Err(UsbError::Disconnected(msg)) => {
+                tracing::warn!(reason = %msg, "USB dongle disconnected while sending ACL packet");
+                return Flow::ExitClean;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, bytes = frag.len(), "failed to send ACL packet");
+                return Flow::ExitClean;
+            }
+        }
+    }
+    Flow::Continue
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_l2cap_actions(
+    actions: Vec<L2capAction>,
+    l2cap: &L2capManager,
+    sdp: &SdpServer,
+    pairing: &PairingManager,
+    auth: &mut AuthCoordinator,
+    acl_tx: &mut AclTxQueue,
+    cmd_queue: &mut HciCmdQueue,
+    usb: &UsbTransport,
+) -> Flow {
+    for action in actions {
+        match action {
+            L2capAction::SendPdu { handle, pdu } => {
+                acl_tx.enqueue_l2cap_pdu(handle, &pdu);
+                if matches!(drain_acl_tx(acl_tx, usb), Flow::ExitClean) {
+                    return Flow::ExitClean;
+                }
+            }
+            L2capAction::RequestEncryption { handle } => {
+                if let Some(cmd) = auth.on_l2cap_request_encryption(handle, l2cap, pairing) {
+                    cmd_queue.enqueue(cmd);
+                    if matches!(drain_cmd_queue(cmd_queue, usb), Flow::ExitClean) {
+                        return Flow::ExitClean;
+                    }
+                }
+            }
+            L2capAction::ChannelOpened {
+                handle,
+                psm,
+                local_cid,
+                remote_cid,
+                peer_mtu,
+            } => {
+                tracing::info!(
+                    handle = format_args!("0x{:04X}", handle.raw()),
+                    psm = format_args!("0x{psm:04X}"),
+                    local_cid = format_args!("0x{local_cid:04X}"),
+                    remote_cid = format_args!("0x{remote_cid:04X}"),
+                    peer_mtu,
+                    "L2CAP channel opened"
+                );
+            }
+            L2capAction::ChannelData {
+                handle,
+                psm: PSM_SDP,
+                local_cid,
+                peer_mtu,
+                payload,
+            } => {
+                if handle_sdp_channel_data(l2cap, sdp, acl_tx, handle, local_cid, peer_mtu, &payload)
+                {
+                    if matches!(drain_acl_tx(acl_tx, usb), Flow::ExitClean) {
+                        return Flow::ExitClean;
+                    }
+                } else {
+                    tracing::warn!(
+                        handle = format_args!("0x{:04X}", handle.raw()),
+                        local_cid = format_args!("0x{local_cid:04X}"),
+                        "dropped SDP response: L2CAP channel no longer open"
+                    );
+                }
+            }
+            L2capAction::ChannelData {
+                handle,
+                psm: PSM_AVDTP,
+                local_cid,
+                payload,
+                ..
+            } => {
+                tracing::info!(
+                    handle = format_args!("0x{:04X}", handle.raw()),
+                    local_cid = format_args!("0x{local_cid:04X}"),
+                    len = payload.len(),
+                    hex_prefix = %format_hex_prefix(&payload, AVDTP_HEX_PREFIX_LEN),
+                    "AVDTP L2CAP payload received (full AVDTP deferred to M3)"
+                );
+            }
+            L2capAction::ChannelData {
+                handle,
+                psm,
+                local_cid,
+                payload,
+                ..
+            } => {
+                tracing::debug!(
+                    handle = format_args!("0x{:04X}", handle.raw()),
+                    psm = format_args!("0x{psm:04X}"),
+                    local_cid = format_args!("0x{local_cid:04X}"),
+                    len = payload.len(),
+                    "L2CAP payload received on unhandled PSM"
+                );
+            }
+            L2capAction::ChannelClosed {
+                handle,
+                psm,
+                local_cid,
+            } => {
+                tracing::info!(
+                    handle = format_args!("0x{:04X}", handle.raw()),
+                    psm = format_args!("0x{psm:04X}"),
+                    local_cid = format_args!("0x{local_cid:04X}"),
+                    "L2CAP channel closed"
+                );
+            }
+            L2capAction::StatusChanged(msg) => {
+                tracing::info!(status = %msg, "L2CAP status changed");
+            }
+        }
+    }
+    Flow::Continue
+}
+
 fn execute_actions(
     actions: Vec<PairingAction>,
     cmd_queue: &mut HciCmdQueue,
+    auth: &mut AuthCoordinator,
     usb: &UsbTransport,
     store: &DeviceStore,
     store_data: &mut StoreData,
@@ -406,6 +671,7 @@ fn execute_actions(
     for action in actions {
         match &action {
             PairingAction::SendCommand(cmd) => {
+                auth.on_command_sent(cmd);
                 cmd_queue.enqueue(cmd.clone());
                 if matches!(drain_cmd_queue(cmd_queue, usb), Flow::ExitClean) {
                     return Flow::ExitClean;
@@ -735,13 +1001,24 @@ fn run() -> Result<(), String> {
     );
 
     let mut acl_tx = AclTxQueue::new(info.acl_mtu, info.acl_max_pkts);
+    let mut acl_rx = AclRxReassembler::new();
     let mut cmd_queue = HciCmdQueue::new();
+    let mut auth = AuthCoordinator::default();
     let mut pairing = PairingManager::new(known_peers, last_connected);
+    let mut l2cap = L2capManager::new();
+    let sdp = SdpServer::default_a2dp_sink();
     let start = Instant::now();
 
     let initial_actions = pairing.on_controller_ready(now_ms(start));
     if matches!(
-        execute_actions(initial_actions, &mut cmd_queue, &usb, &store, &mut store_data),
+        execute_actions(
+            initial_actions,
+            &mut cmd_queue,
+            &mut auth,
+            &usb,
+            &store,
+            &mut store_data,
+        ),
         Flow::ExitClean
     ) {
         usb.shutdown(false);
@@ -757,26 +1034,97 @@ fn run() -> Result<(), String> {
                 Ok(ev) => {
                     log_hci_event(&ev);
                     cmd_queue.on_event(&ev);
+                    let mut l2cap_actions = Vec::new();
+                    let mut auth_cmd = None;
                     match &ev {
                         HciEvent::NumberOfCompletedPackets { entries } => {
                             for &(handle, count) in entries {
                                 acl_tx.on_completed_packets(handle, count);
                             }
+                            if matches!(drain_acl_tx(&mut acl_tx, &usb), Flow::ExitClean) {
+                                usb.shutdown(false);
+                                return Ok(());
+                            }
+                        }
+                        HciEvent::ConnectionComplete {
+                            status: 0x00,
+                            handle,
+                            encryption_enabled: true,
+                            ..
+                        } => {
+                            l2cap_actions.extend(l2cap.on_encryption_change(*handle, 0x00, true));
+                        }
+                        HciEvent::AuthenticationComplete { status, handle } => {
+                            auth_cmd = auth.on_authentication_complete(
+                                *status,
+                                *handle,
+                                l2cap.is_encrypted(*handle),
+                            );
+                            if *status != 0x00 {
+                                l2cap_actions
+                                    .extend(l2cap.on_encryption_change(*handle, *status, false));
+                            }
+                        }
+                        HciEvent::EncryptionChange {
+                            status,
+                            handle,
+                            enabled,
+                        } => {
+                            auth.on_encryption_change(*handle);
+                            l2cap_actions
+                                .extend(l2cap.on_encryption_change(*handle, *status, *enabled));
                         }
                         HciEvent::DisconnectionComplete {
                             status: 0x00,
                             handle,
                             ..
                         } => {
-                            acl_tx.on_disconnect(*handle);
+                            l2cap_actions.extend(handle_acl_disconnect(
+                                *handle,
+                                &mut auth,
+                                &mut acl_tx,
+                                &mut acl_rx,
+                                &mut l2cap,
+                            ));
+                        }
+                        HciEvent::CommandStatus { status, opcode, .. } if *status != 0x00 => {
+                            auth.on_command_status_error(*opcode);
                         }
                         _ => {}
                     }
                     let actions = pairing.on_event(&ev, now_ms(start));
                     if matches!(
-                        execute_actions(actions, &mut cmd_queue, &usb, &store, &mut store_data),
+                        execute_actions(
+                            actions,
+                            &mut cmd_queue,
+                            &mut auth,
+                            &usb,
+                            &store,
+                            &mut store_data,
+                        ),
                         Flow::ExitClean
-                    ) || matches!(drain_cmd_queue(&mut cmd_queue, &usb), Flow::ExitClean)
+                    ) {
+                        usb.shutdown(false);
+                        return Ok(());
+                    }
+                    if let Some(cmd) = auth_cmd {
+                        auth.on_command_sent(&cmd);
+                        cmd_queue.enqueue(cmd);
+                    }
+                    if matches!(drain_cmd_queue(&mut cmd_queue, &usb), Flow::ExitClean)
+                        || matches!(
+                            execute_l2cap_actions(
+                                l2cap_actions,
+                                &l2cap,
+                                &sdp,
+                                &pairing,
+                                &mut auth,
+                                &mut acl_tx,
+                                &mut cmd_queue,
+                                &usb,
+                            ),
+                            Flow::ExitClean
+                        )
                     {
                         usb.shutdown(false);
                         return Ok(());
@@ -786,15 +1134,27 @@ fn run() -> Result<(), String> {
                     tracing::warn!(error = %err, len = raw.len(), "failed to decode HCI event");
                 }
             },
-            Ok(UsbRxPacket::Acl(raw)) => match AclHeader::decode(&raw) {
-                Ok(hdr) => {
-                    tracing::info!(
-                        handle = format_args!("0x{:04X}", hdr.handle.raw()),
-                        pb = ?hdr.pb,
-                        len = hdr.length,
-                        "ACL packet received (L2CAP deferred to M2)"
-                    );
+            Ok(UsbRxPacket::Acl(raw)) => match acl_rx.push_acl_frame(&raw) {
+                Ok(Some(pdu)) => {
+                    let l2cap_actions = l2cap.on_acl_pdu(&pdu, now_ms(start));
+                    if matches!(
+                        execute_l2cap_actions(
+                            l2cap_actions,
+                            &l2cap,
+                            &sdp,
+                            &pairing,
+                            &mut auth,
+                            &mut acl_tx,
+                            &mut cmd_queue,
+                            &usb,
+                        ),
+                        Flow::ExitClean
+                    ) {
+                        usb.shutdown(false);
+                        return Ok(());
+                    }
                 }
+                Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(error = %err, bytes = raw.len(), "received malformed ACL packet");
                 }
@@ -830,7 +1190,14 @@ fn run() -> Result<(), String> {
                         } else {
                             let actions = pairing.start_pairing(now_ms(start));
                             if matches!(
-                                execute_actions(actions, &mut cmd_queue, &usb, &store, &mut store_data),
+                                execute_actions(
+                                    actions,
+                                    &mut cmd_queue,
+                                    &mut auth,
+                                    &usb,
+                                    &store,
+                                    &mut store_data,
+                                ),
                                 Flow::ExitClean
                             ) {
                                 usb.shutdown(false);
@@ -843,7 +1210,14 @@ fn run() -> Result<(), String> {
                         if actions.is_empty() {
                             tracing::info!("pairing mode is not open");
                         } else if matches!(
-                            execute_actions(actions, &mut cmd_queue, &usb, &store, &mut store_data),
+                            execute_actions(
+                                actions,
+                                &mut cmd_queue,
+                                &mut auth,
+                                &usb,
+                                &store,
+                                &mut store_data,
+                            ),
                             Flow::ExitClean
                         ) {
                             usb.shutdown(false);
@@ -864,7 +1238,14 @@ fn run() -> Result<(), String> {
                                     "cannot start reconnect (no last-connected paired device or connection attempt already in progress)"
                                 );
                             } else if matches!(
-                                execute_actions(actions, &mut cmd_queue, &usb, &store, &mut store_data),
+                                execute_actions(
+                                    actions,
+                                    &mut cmd_queue,
+                                    &mut auth,
+                                    &usb,
+                                    &store,
+                                    &mut store_data,
+                                ),
                                 Flow::ExitClean
                             ) {
                                 usb.shutdown(false);
@@ -877,7 +1258,14 @@ fn run() -> Result<(), String> {
                             Ok(addr) => {
                                 let actions = pairing.forget_device(addr);
                                 if matches!(
-                                    execute_actions(actions, &mut cmd_queue, &usb, &store, &mut store_data),
+                                    execute_actions(
+                                        actions,
+                                        &mut cmd_queue,
+                                        &mut auth,
+                                        &usb,
+                                        &store,
+                                        &mut store_data,
+                                    ),
                                     Flow::ExitClean
                                 ) {
                                     usb.shutdown(false);
@@ -905,9 +1293,30 @@ fn run() -> Result<(), String> {
             }
         }
 
-        let tick_actions = pairing.tick(now_ms(start));
+        let tick_now = now_ms(start);
+        let tick_actions = pairing.tick(tick_now);
+        let l2cap_tick = l2cap.tick(tick_now);
         if matches!(
-            execute_actions(tick_actions, &mut cmd_queue, &usb, &store, &mut store_data),
+            execute_actions(
+                tick_actions,
+                &mut cmd_queue,
+                &mut auth,
+                &usb,
+                &store,
+                &mut store_data,
+            ),
+            Flow::ExitClean
+        ) || matches!(
+            execute_l2cap_actions(
+                l2cap_tick,
+                &l2cap,
+                &sdp,
+                &pairing,
+                &mut auth,
+                &mut acl_tx,
+                &mut cmd_queue,
+                &usb,
+            ),
             Flow::ExitClean
         ) {
             usb.shutdown(false);
@@ -1155,6 +1564,401 @@ mod tests {
         assert_eq!(
             summary,
             "IoCapabilityRequestNegativeReply(AA:BB:CC:DD:EE:01, reason=0x05)"
+        );
+    }
+
+    fn make_active_pairing(addr: BdAddr, handle: ConnHandle, outbound: bool) -> PairingManager {
+        let mut pairing = PairingManager::new(
+            vec![PeerRecord {
+                bd_addr: addr,
+                link_key: LinkKey::from_hex(KEY_A).unwrap(),
+                key_type: 0x04,
+                name: None,
+            }],
+            Some(addr),
+        );
+        if outbound {
+            let _ = pairing.on_controller_ready(0);
+        } else {
+            let _ = pairing.on_event(
+                &HciEvent::ConnectionRequest {
+                    bd_addr: addr,
+                    class_of_device: [0x0C, 0x02, 0x5A],
+                    link_type: 0x01,
+                },
+                0,
+            );
+        }
+        let _ = pairing.on_event(
+            &HciEvent::ConnectionComplete {
+                status: 0x00,
+                handle,
+                bd_addr: addr,
+                link_type: 0x01,
+                encryption_enabled: false,
+            },
+            10,
+        );
+        pairing
+    }
+
+    #[test]
+    fn auth_coordinator_deduplicates_outbound_and_handles_inbound_encryption() {
+        let addr = BdAddr::from_str_colon(ADDR_A).unwrap();
+        let handle = ConnHandle::new(0x0042);
+        // Simulate a handle carrying unnormalized PB/BC flag bits in upper nibble.
+        let flagged_handle = ConnHandle(0x2042);
+        assert_eq!(flagged_handle.0 & ConnHandle::MASK, handle.raw());
+
+        // Case 1: Outbound auth already in flight -> RequestEncryption is deduplicated,
+        // and AuthenticationComplete(0x00) does NOT emit a duplicate SetConnectionEncryption.
+        let mut auth = AuthCoordinator::default();
+        let l2cap = L2capManager::new();
+        let pairing_out = make_active_pairing(addr, handle, true);
+        auth.on_command_sent(&HciCommand::AuthenticationRequested(handle));
+        assert_eq!(
+            auth.on_l2cap_request_encryption(flagged_handle, &l2cap, &pairing_out),
+            None
+        );
+        assert_eq!(
+            auth.on_authentication_complete(0x00, flagged_handle, false),
+            None
+        );
+        // When PairingManager subsequently emits SetConnectionEncryption, duplicate auth is still blocked.
+        auth.on_command_sent(&HciCommand::SetConnectionEncryption {
+            handle,
+            enable: true,
+        });
+        assert_eq!(
+            auth.on_l2cap_request_encryption(handle, &l2cap, &pairing_out),
+            None
+        );
+        auth.on_encryption_change(flagged_handle);
+
+        // Case 2: Inbound connection -> RequestEncryption sends AuthenticationRequested,
+        // duplicate request while in flight is suppressed, AuthenticationComplete(0x00)
+        // triggers SetConnectionEncryption.
+        let pairing_in = make_active_pairing(addr, handle, false);
+        assert_eq!(
+            auth.on_l2cap_request_encryption(flagged_handle, &l2cap, &pairing_in),
+            Some(HciCommand::AuthenticationRequested(handle))
+        );
+        assert_eq!(
+            auth.on_l2cap_request_encryption(handle, &l2cap, &pairing_in),
+            None
+        );
+        assert_eq!(
+            auth.on_authentication_complete(0x00, flagged_handle, false),
+            Some(HciCommand::SetConnectionEncryption {
+                handle,
+                enable: true,
+            })
+        );
+        // Simulate sending the returned SetConnectionEncryption command.
+        auth.on_command_sent(&HciCommand::SetConnectionEncryption {
+            handle,
+            enable: true,
+        });
+        assert_eq!(
+            auth.on_l2cap_request_encryption(handle, &l2cap, &pairing_in),
+            None
+        );
+        auth.on_encryption_change(handle);
+
+        // Case 3: AuthenticationComplete failure clears flags and emits no SetConnectionEncryption.
+        assert_eq!(
+            auth.on_l2cap_request_encryption(handle, &l2cap, &pairing_in),
+            Some(HciCommand::AuthenticationRequested(handle))
+        );
+        assert_eq!(
+            auth.on_authentication_complete(0x05, handle, false),
+            None
+        );
+        // After failure, a new request is no longer blocked.
+        assert_eq!(
+            auth.on_l2cap_request_encryption(handle, &l2cap, &pairing_in),
+            Some(HciCommand::AuthenticationRequested(handle))
+        );
+
+        // Case 4: CommandStatus error for AuthenticationRequested (0x0411) clears flags.
+        auth.on_command_status_error(0x0411);
+        assert_eq!(
+            auth.on_l2cap_request_encryption(handle, &l2cap, &pairing_in),
+            Some(HciCommand::AuthenticationRequested(handle))
+        );
+
+        // Case 5: Already encrypted link or non-matching peer emits nothing.
+        let mut l2cap_enc = L2capManager::new();
+        let _ = l2cap_enc.on_encryption_change(handle, 0x00, true);
+        let mut auth_enc = AuthCoordinator::default();
+        assert_eq!(
+            auth_enc.on_l2cap_request_encryption(handle, &l2cap_enc, &pairing_in),
+            None
+        );
+        let other_handle = ConnHandle::new(0x0099);
+        assert_eq!(
+            auth_enc.on_l2cap_request_encryption(other_handle, &l2cap, &pairing_in),
+            None
+        );
+    }
+
+    #[test]
+    fn sdp_round_trip_via_l2cap_sdp_server_and_acl_tx_queue() {
+        use bt_core::l2cap::codec::{
+            encode_sig_command, CID_SIGNALING, ConfigOption, ConfigResult, SigCommand,
+        };
+        use bt_core::sdp::de::{encode_de, DataElement};
+        use bt_core::sdp::AUDIO_SINK_RECORD_HANDLE;
+
+        let handle = ConnHandle::new(0x0042);
+        let remote_cid = 0x0050;
+        let mut l2cap = L2capManager::new();
+        let sdp = SdpServer::default_a2dp_sink();
+        let mut acl_tx = AclTxQueue::new(679, 8);
+        let mut peer_rx = AclRxReassembler::new();
+
+        // 1. Open PSM_SDP channel.
+        let conn_actions = l2cap.on_acl_pdu(
+            &bt_core::hci::controller::L2capPdu {
+                handle,
+                cid: CID_SIGNALING,
+                payload: encode_sig_command(&SigCommand::ConnectionRequest {
+                    id: 1,
+                    psm: PSM_SDP,
+                    source_cid: remote_cid,
+                }),
+            },
+            0,
+        );
+        let mut local_cid = None;
+        for action in conn_actions {
+            if let L2capAction::SendPdu { pdu, .. } = action {
+                if let Ok(cmds) = bt_core::l2cap::codec::decode_sig_commands(&pdu[4..]) {
+                    for cmd in cmds {
+                        if let SigCommand::ConnectionResponse { dest_cid, .. } = cmd {
+                            local_cid = Some(dest_cid);
+                        }
+                    }
+                }
+            }
+        }
+        let local_cid = local_cid.expect("SDP ConnectionResponse must assign local CID");
+
+        // 2. Peer sends ConfigRequest and ConfigResponse to move channel to OPEN.
+        let _ = l2cap.on_acl_pdu(
+            &bt_core::hci::controller::L2capPdu {
+                handle,
+                cid: CID_SIGNALING,
+                payload: encode_sig_command(&SigCommand::ConfigurationRequest {
+                    id: 2,
+                    dest_cid: local_cid,
+                    flags: 0,
+                    options: vec![ConfigOption::Mtu(672)],
+                }),
+            },
+            10,
+        );
+        let opened = l2cap.on_acl_pdu(
+            &bt_core::hci::controller::L2capPdu {
+                handle,
+                cid: CID_SIGNALING,
+                payload: encode_sig_command(&SigCommand::ConfigurationResponse {
+                    id: 1,
+                    source_cid: local_cid,
+                    flags: 0,
+                    result: ConfigResult::Success,
+                    options: vec![],
+                }),
+            },
+            20,
+        );
+        assert!(opened.iter().any(|a| matches!(
+            a,
+            L2capAction::ChannelOpened {
+                psm: PSM_SDP,
+                local_cid: cid,
+                ..
+            } if *cid == local_cid
+        )));
+
+        // 3. Peer sends SDP ServiceSearchAttributeRequest for UUID 0x110B (AudioSink).
+        let mut params = Vec::new();
+        encode_de(
+            &DataElement::Sequence(vec![DataElement::Uuid16(0x110B)]),
+            &mut params,
+        );
+        params.extend_from_slice(&512u16.to_be_bytes());
+        encode_de(
+            &DataElement::Sequence(vec![DataElement::Uint32(0x0000_FFFF)]),
+            &mut params,
+        );
+        params.push(0x00); // continuation state length 0
+        let mut sdp_req = vec![0x06, 0x00, 0x07];
+        sdp_req.extend_from_slice(&(params.len() as u16).to_be_bytes());
+        sdp_req.extend_from_slice(&params);
+
+        let data_actions = l2cap.on_acl_pdu(
+            &bt_core::hci::controller::L2capPdu {
+                handle,
+                cid: local_cid,
+                payload: sdp_req,
+            },
+            30,
+        );
+        let mut queued = false;
+        for action in data_actions {
+            if let L2capAction::ChannelData {
+                handle,
+                psm: PSM_SDP,
+                local_cid,
+                peer_mtu,
+                payload,
+            } = action
+            {
+                queued = handle_sdp_channel_data(
+                    &l2cap,
+                    &sdp,
+                    &mut acl_tx,
+                    handle,
+                    local_cid,
+                    peer_mtu,
+                    &payload,
+                );
+            }
+        }
+        assert!(queued, "SDP response must be queued into AclTxQueue");
+
+        let acl_frame = acl_tx.poll_tx().expect("framed ACL packet in tx queue");
+        assert_eq!(acl_tx.credits(), 7);
+        let reassembled = peer_rx
+            .push_acl_frame(&acl_frame)
+            .expect("valid ACL frame")
+            .expect("complete L2CAP PDU");
+        assert_eq!(reassembled.cid, remote_cid);
+        assert_eq!(reassembled.payload[0], 0x07); // ServiceSearchAttributeResponse
+        assert_eq!(
+            u16::from_be_bytes([reassembled.payload[1], reassembled.payload[2]]),
+            0x0007
+        );
+        // Response must contain the A2DP Audio Sink service record handle 0x0001_0001.
+        let handle_bytes = AUDIO_SINK_RECORD_HANDLE.to_be_bytes();
+        assert!(reassembled
+            .payload
+            .windows(4)
+            .any(|w| w == handle_bytes));
+    }
+
+    #[test]
+    fn format_hex_prefix_handles_empty_short_and_truncated() {
+        assert_eq!(format_hex_prefix(&[], 32), "");
+        assert_eq!(format_hex_prefix(&[0x01, 0x0A, 0xFF], 32), "01 0A FF");
+        let long: Vec<u8> = (0u8..40).collect();
+        let formatted = format_hex_prefix(&long, 4);
+        assert_eq!(formatted, "00 01 02 03");
+    }
+
+    #[test]
+    fn handle_acl_disconnect_clears_auth_acl_and_l2cap_state() {
+        use bt_core::l2cap::codec::{
+            encode_sig_command, wrap_basic_pdu, CID_SIGNALING, ConfigOption, ConfigResult,
+            SigCommand,
+        };
+
+        let addr = BdAddr::from_str_colon(ADDR_A).unwrap();
+        let handle = ConnHandle::new(0x0042);
+        let mut auth = AuthCoordinator::default();
+        let mut acl_tx = AclTxQueue::new(100, 4);
+        let mut acl_rx = AclRxReassembler::new();
+        let mut l2cap = L2capManager::new();
+        let pairing = make_active_pairing(addr, handle, false);
+
+        // Put auth in flight.
+        assert!(auth
+            .on_l2cap_request_encryption(handle, &l2cap, &pairing)
+            .is_some());
+
+        // Consume one ACL TX credit.
+        acl_tx.enqueue_l2cap_pdu(handle, &wrap_basic_pdu(CID_SIGNALING, &[0x08, 0x01, 0x00, 0x00]));
+        assert!(acl_tx.poll_tx().is_some());
+        assert_eq!(acl_tx.credits(), 3);
+
+        // Feed an incomplete first ACL fragment into acl_rx.
+        let partial = [0x42, 0x20, 0x04, 0x00, 0x10, 0x00, 0x01, 0x00];
+        assert_eq!(acl_rx.push_acl_frame(&partial), Ok(None));
+
+        // Open an SDP L2CAP channel so disconnect emits ChannelClosed.
+        let conn_actions = l2cap.on_acl_pdu(
+            &bt_core::hci::controller::L2capPdu {
+                handle,
+                cid: CID_SIGNALING,
+                payload: encode_sig_command(&SigCommand::ConnectionRequest {
+                    id: 1,
+                    psm: PSM_SDP,
+                    source_cid: 0x0055,
+                }),
+            },
+            0,
+        );
+        let local_cid = conn_actions
+            .iter()
+            .find_map(|a| match a {
+                L2capAction::SendPdu { pdu, .. } => {
+                    bt_core::l2cap::codec::decode_sig_commands(&pdu[4..])
+                        .ok()?
+                        .into_iter()
+                        .find_map(|cmd| match cmd {
+                            SigCommand::ConnectionResponse { dest_cid, .. } => Some(dest_cid),
+                            _ => None,
+                        })
+                }
+                _ => None,
+            })
+            .expect("local CID assigned");
+        let _ = l2cap.on_acl_pdu(
+            &bt_core::hci::controller::L2capPdu {
+                handle,
+                cid: CID_SIGNALING,
+                payload: encode_sig_command(&SigCommand::ConfigurationRequest {
+                    id: 2,
+                    dest_cid: local_cid,
+                    flags: 0,
+                    options: vec![ConfigOption::Mtu(672)],
+                }),
+            },
+            1,
+        );
+        let _ = l2cap.on_acl_pdu(
+            &bt_core::hci::controller::L2capPdu {
+                handle,
+                cid: CID_SIGNALING,
+                payload: encode_sig_command(&SigCommand::ConfigurationResponse {
+                    id: 1,
+                    source_cid: local_cid,
+                    flags: 0,
+                    result: ConfigResult::Success,
+                    options: vec![],
+                }),
+            },
+            2,
+        );
+
+        let closed = handle_acl_disconnect(handle, &mut auth, &mut acl_tx, &mut acl_rx, &mut l2cap);
+        assert_eq!(acl_tx.credits(), 4);
+        assert_eq!(
+            closed,
+            vec![L2capAction::ChannelClosed {
+                handle,
+                psm: PSM_SDP,
+                local_cid,
+            }]
+        );
+        // Continuing fragment after disconnect must be dropped cleanly (Ok(None)).
+        let cont = [0x42, 0x10, 0x02, 0x00, 0xAA, 0xBB];
+        assert_eq!(acl_rx.push_acl_frame(&cont), Ok(None));
+        // Auth coordinator must be cleared so a new connection on the same handle can request auth.
+        assert_eq!(
+            auth.on_l2cap_request_encryption(handle, &l2cap, &pairing),
+            Some(HciCommand::AuthenticationRequested(handle))
         );
     }
 }
