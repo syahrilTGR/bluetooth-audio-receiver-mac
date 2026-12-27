@@ -98,6 +98,7 @@ struct PeerState {
     initiator_open_pending: bool,
     initiator_media_open_pending: bool,
     initiator_phase: InitiatorPhase,
+    pending_source_seids: Vec<u8>,
     next_tl: u8,
 }
 
@@ -114,6 +115,7 @@ impl PeerState {
             initiator_open_pending: false,
             initiator_media_open_pending: false,
             initiator_phase: InitiatorPhase::None,
+            pending_source_seids: Vec::new(),
             next_tl: 0,
         }
     }
@@ -130,6 +132,7 @@ impl PeerState {
         self.active_config = None;
         self.initiator_phase = InitiatorPhase::None;
         self.initiator_media_open_pending = false;
+        self.pending_source_seids.clear();
     }
 }
 
@@ -178,6 +181,9 @@ impl AvdtpManager {
             peer.signaling_cid = Some(local_cid);
             peer.reassembler.clear();
             if peer.initiator_open_pending {
+                // Without `outbound: bool` in this API, `local_cid` for our outbound open is
+                // unknown until opened/failed, so we clear the pending flag on the first open
+                // and yield cleanly if the peer subsequently sends a Command.
                 peer.initiator_open_pending = false;
                 let tl = peer.alloc_tl();
                 peer.initiator_phase = InitiatorPhase::AwaitingDiscover { tl };
@@ -199,16 +205,6 @@ impl AvdtpManager {
             return Vec::new();
         }
 
-        if peer.initiator_open_pending {
-            peer.initiator_open_pending = false;
-            return vec![
-                AvdtpAction::CloseL2capChannel { handle, local_cid },
-                AvdtpAction::StatusChanged(
-                    "closed duplicate AVDTP signaling channel (glare)".to_owned(),
-                ),
-            ];
-        }
-
         vec![
             AvdtpAction::CloseL2capChannel { handle, local_cid },
             AvdtpAction::StatusChanged(format!(
@@ -218,6 +214,10 @@ impl AvdtpManager {
     }
 
     /// Notifies AVDTP that an outbound `PSM_AVDTP` channel open failed.
+    ///
+    /// Note: without `outbound: bool` on `on_channel_opened`/`on_channel_open_failed`, a late
+    /// failure from a concurrent duplicate outbound signaling open cannot be distinguished from
+    /// a pending media open with a different CID.
     pub fn on_channel_open_failed(
         &mut self,
         handle: ConnHandle,
@@ -233,11 +233,14 @@ impl AvdtpManager {
             peer.initiator_open_pending = false;
             if peer.signaling_cid.is_none() {
                 peer.initiator_phase = InitiatorPhase::None;
+                peer.pending_source_seids.clear();
             }
             actions.push(AvdtpAction::StatusChanged(format!(
                 "AVDTP signaling channel open failed (cid={local_cid:#x})"
             )));
-        } else if peer.initiator_media_open_pending || peer.media_cid == Some(local_cid) {
+        } else if peer.signaling_cid != Some(local_cid)
+            && (peer.initiator_media_open_pending || peer.media_cid == Some(local_cid))
+        {
             peer.initiator_media_open_pending = false;
             if peer.media_cid == Some(local_cid) {
                 peer.media_cid = None;
@@ -294,6 +297,7 @@ impl AvdtpManager {
             if peer.sep_state == SepState::Idle && peer.initiator_phase != InitiatorPhase::None {
                 peer.initiator_phase = InitiatorPhase::None;
                 peer.initiator_media_open_pending = false;
+                peer.pending_source_seids.clear();
             }
             handle_command(peer, handle, local_cid, msg)
         } else {
@@ -1008,41 +1012,25 @@ fn handle_response(
         {
             if msg.message_type != MessageType::ResponseAccept {
                 peer.initiator_phase = InitiatorPhase::None;
+                peer.pending_source_seids.clear();
                 return vec![AvdtpAction::StatusChanged(
                     "AVDTP Discover rejected by peer".to_owned(),
                 )];
             }
-            let source_seid = msg
+            peer.pending_source_seids = msg
                 .params
                 .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|&chunk| SeidInfo::decode(chunk))
-                .find(|info| {
+                .filter(|info| {
                     info.media_type == MEDIA_TYPE_AUDIO
                         && info.tsep == TSEP_SOURCE
                         && !info.in_use
                 })
-                .map(|info| info.seid);
-            let Some(remote_seid) = source_seid else {
-                peer.initiator_phase = InitiatorPhase::None;
-                return vec![AvdtpAction::StatusChanged(
-                    "AVDTP Discover found no available audio source SEP".to_owned(),
-                )];
-            };
-            let next_tl = peer.alloc_tl();
-            peer.initiator_phase = InitiatorPhase::AwaitingGetAllCaps {
-                tl: next_tl,
-                remote_seid,
-            };
-            vec![send_msg(
-                handle,
-                cid,
-                next_tl,
-                MessageType::Command,
-                SignalId::GetAllCapabilities,
-                vec![(remote_seid & 0x3F) << 2],
-            )]
+                .map(|info| info.seid)
+                .collect();
+            try_next_source_seid(peer, handle, cid)
         }
         InitiatorPhase::AwaitingGetAllCaps { tl, remote_seid }
             if msg.transaction_label == tl && msg.signal_id == SignalId::GetAllCapabilities =>
@@ -1060,22 +1048,14 @@ fn handle_response(
                 {
                     send_get_capabilities(peer, handle, cid, remote_seid)
                 }
-                _ => {
-                    peer.initiator_phase = InitiatorPhase::None;
-                    vec![AvdtpAction::StatusChanged(
-                        "AVDTP GetAllCapabilities rejected by peer".to_owned(),
-                    )]
-                }
+                _ => try_next_source_seid(peer, handle, cid),
             }
         }
         InitiatorPhase::AwaitingGetCaps { tl, remote_seid }
             if msg.transaction_label == tl && msg.signal_id == SignalId::GetCapabilities =>
         {
             if msg.message_type != MessageType::ResponseAccept {
-                peer.initiator_phase = InitiatorPhase::None;
-                return vec![AvdtpAction::StatusChanged(
-                    "AVDTP GetCapabilities rejected by peer".to_owned(),
-                )];
+                return try_next_source_seid(peer, handle, cid);
             }
             send_set_config_from_caps(peer, handle, cid, remote_seid, &msg.params)
         }
@@ -1084,6 +1064,7 @@ fn handle_response(
             remote_seid,
             config,
         } if msg.transaction_label == tl && msg.signal_id == SignalId::SetConfiguration => {
+            peer.pending_source_seids.clear();
             if msg.message_type != MessageType::ResponseAccept {
                 peer.initiator_phase = InitiatorPhase::None;
                 return vec![AvdtpAction::StatusChanged(
@@ -1132,6 +1113,33 @@ fn handle_response(
     }
 }
 
+fn try_next_source_seid(
+    peer: &mut PeerState,
+    handle: ConnHandle,
+    cid: u16,
+) -> Vec<AvdtpAction> {
+    if peer.pending_source_seids.is_empty() {
+        peer.initiator_phase = InitiatorPhase::None;
+        return vec![AvdtpAction::StatusChanged(
+            "AVDTP peer has no available compatible SBC source SEP".to_owned(),
+        )];
+    }
+    let remote_seid = peer.pending_source_seids.remove(0);
+    let next_tl = peer.alloc_tl();
+    peer.initiator_phase = InitiatorPhase::AwaitingGetAllCaps {
+        tl: next_tl,
+        remote_seid,
+    };
+    vec![send_msg(
+        handle,
+        cid,
+        next_tl,
+        MessageType::Command,
+        SignalId::GetAllCapabilities,
+        vec![(remote_seid & 0x3F) << 2],
+    )]
+}
+
 fn send_get_capabilities(
     peer: &mut PeerState,
     handle: ConnHandle,
@@ -1164,10 +1172,7 @@ fn send_set_config_from_caps(
         .ok()
         .and_then(|caps| select_sbc_from_caps(&caps));
     let Some(config) = config else {
-        peer.initiator_phase = InitiatorPhase::None;
-        return vec![AvdtpAction::StatusChanged(
-            "AVDTP peer has no compatible SBC source configuration".to_owned(),
-        )];
+        return try_next_source_seid(peer, handle, cid);
     };
     let next_tl = peer.alloc_tl();
     peer.initiator_phase = InitiatorPhase::AwaitingSetConfig {
@@ -1924,5 +1929,210 @@ mod tests {
         assert_eq!(disc_actions, vec![AvdtpAction::StreamClosed { handle: h4 }]);
         assert_eq!(mgr.sep_state(h4), SepState::Idle);
         assert_eq!(mgr.active_config(h4), None);
+    }
+
+    #[test]
+    fn fallback_initiator_skips_non_sbc_source_sep_and_selects_sbc() {
+        let mut mgr = AvdtpManager::new();
+        let h = ConnHandle::new(0x0050);
+        let sig_cid = 0x0060;
+
+        mgr.on_link_encrypted(h, true, 1_000);
+        assert_eq!(
+            mgr.tick(3_000),
+            vec![AvdtpAction::OpenL2capChannel {
+                handle: h,
+                psm: PSM_AVDTP,
+            }]
+        );
+        let open_actions = mgr.on_channel_opened(h, sig_cid, 3_010);
+        let disc_tl = extract_signaling(&open_actions)[0].2.transaction_label;
+
+        // Discover returns SEID 1 (unused Audio Source, will report AAC 0x02),
+        // SEID 2 (unused Audio Source, will reject GetAllCapabilities),
+        // and SEID 3 (unused Audio Source, SBC).
+        let mut disc_params = Vec::new();
+        for seid in [1u8, 2u8, 3u8] {
+            disc_params.extend_from_slice(
+                &SeidInfo {
+                    seid,
+                    in_use: false,
+                    media_type: MEDIA_TYPE_AUDIO,
+                    tsep: TSEP_SOURCE,
+                }
+                .encode(),
+            );
+        }
+        let disc_rsp = encode_signaling(&SignalingMessage {
+            transaction_label: disc_tl,
+            message_type: MessageType::ResponseAccept,
+            signal_id: SignalId::Discover,
+            params: disc_params,
+        });
+        let sigs = extract_signaling(&mgr.on_channel_data(h, sig_cid, &disc_rsp));
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].2.signal_id, SignalId::GetAllCapabilities);
+        assert_eq!(sigs[0].2.params, vec![1 << 2]);
+        let gac_1_tl = sigs[0].2.transaction_label;
+
+        // SEID 1 replies with non-SBC codec (AAC 0x02) -> skip and query SEID 2.
+        let aac_caps = encode_capabilities(&[
+            ServiceCapability::MediaTransport,
+            ServiceCapability::MediaCodec {
+                media_type: MEDIA_TYPE_AUDIO,
+                codec_type: 0x02, // AAC
+                info: vec![0x80, 0x01, 0x04, 0x83],
+            },
+        ]);
+        let gac_1_rsp = encode_signaling(&SignalingMessage {
+            transaction_label: gac_1_tl,
+            message_type: MessageType::ResponseAccept,
+            signal_id: SignalId::GetAllCapabilities,
+            params: aac_caps,
+        });
+        let sigs = extract_signaling(&mgr.on_channel_data(h, sig_cid, &gac_1_rsp));
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].2.signal_id, SignalId::GetAllCapabilities);
+        assert_eq!(sigs[0].2.params, vec![2 << 2]);
+        let gac_2_tl = sigs[0].2.transaction_label;
+
+        // SEID 2 rejects GetAllCapabilities (not NotSupportedCommand) -> skip and query SEID 3.
+        let gac_2_rej = encode_signaling(&SignalingMessage {
+            transaction_label: gac_2_tl,
+            message_type: MessageType::ResponseReject,
+            signal_id: SignalId::GetAllCapabilities,
+            params: vec![AvdtpErrorCode::BadState as u8],
+        });
+        let sigs = extract_signaling(&mgr.on_channel_data(h, sig_cid, &gac_2_rej));
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].2.signal_id, SignalId::GetAllCapabilities);
+        assert_eq!(sigs[0].2.params, vec![3 << 2]);
+        let gac_3_tl = sigs[0].2.transaction_label;
+
+        // SEID 3 replies with valid SBC capabilities -> SetConfiguration targets SEID 3.
+        let sbc_source = SbcCodecInfo {
+            frequency_mask: 0x0F,
+            channel_mode_mask: 0x0F,
+            block_len_mask: 0x0F,
+            subbands_mask: 0x03,
+            allocation_mask: 0x03,
+            min_bitpool: 2,
+            max_bitpool: 53,
+        };
+        let gac_3_rsp = encode_signaling(&SignalingMessage {
+            transaction_label: gac_3_tl,
+            message_type: MessageType::ResponseAccept,
+            signal_id: SignalId::GetAllCapabilities,
+            params: encode_capabilities(&sbc_caps(sbc_source)),
+        });
+        let sigs = extract_signaling(&mgr.on_channel_data(h, sig_cid, &gac_3_rsp));
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].2.message_type, MessageType::Command);
+        assert_eq!(sigs[0].2.signal_id, SignalId::SetConfiguration);
+        assert_eq!(sigs[0].2.params[0], 3 << 2);
+        assert_eq!(sigs[0].2.params[1], LOCAL_SINK_SEID << 2);
+    }
+
+    #[test]
+    fn channel_open_failed_handles_signaling_and_media_cleanly() {
+        // 1. Signaling open failure when idle clears initiator_open_pending and emits StatusChanged.
+        let mut mgr = AvdtpManager::new();
+        let h = ConnHandle::new(0x0051);
+        mgr.on_link_encrypted(h, true, 1_000);
+        assert_eq!(
+            mgr.tick(3_000),
+            vec![AvdtpAction::OpenL2capChannel {
+                handle: h,
+                psm: PSM_AVDTP,
+            }]
+        );
+        let fail_actions = mgr.on_channel_open_failed(h, 0x0040);
+        assert_eq!(fail_actions.len(), 1);
+        assert!(matches!(fail_actions[0], AvdtpAction::StatusChanged(_)));
+        assert_eq!(mgr.sep_state(h), SepState::Idle);
+        // After failure, a new encrypted event can schedule fallback again.
+        mgr.on_link_encrypted(h, true, 4_000);
+        assert_eq!(
+            mgr.tick(6_000),
+            vec![AvdtpAction::OpenL2capChannel {
+                handle: h,
+                psm: PSM_AVDTP,
+            }]
+        );
+
+        // 2. Late open failure when signaling is already open and no media open is pending
+        //    does not disturb the active signaling channel or SEP state.
+        let mut mgr = AvdtpManager::new();
+        let h2 = ConnHandle::new(0x0052);
+        let sig_cid = 0x0041;
+        open_and_configure_to_open(&mut mgr, h2, sig_cid);
+        assert!(mgr.on_channel_open_failed(h2, 0x0042).is_empty());
+        assert_eq!(mgr.sep_state(h2), SepState::Open);
+        assert!(mgr.active_config(h2).is_some());
+
+        // 3. Media open failure after initiator Open resets stream and emits StreamClosed.
+        let mut mgr = AvdtpManager::new();
+        let h3 = ConnHandle::new(0x0053);
+        let sig_cid_3 = 0x0043;
+        mgr.on_link_encrypted(h3, true, 1_000);
+        let _ = mgr.tick(3_000);
+        let open_actions = mgr.on_channel_opened(h3, sig_cid_3, 3_010);
+        let disc_tl = extract_signaling(&open_actions)[0].2.transaction_label;
+        let disc_rsp = encode_signaling(&SignalingMessage {
+            transaction_label: disc_tl,
+            message_type: MessageType::ResponseAccept,
+            signal_id: SignalId::Discover,
+            params: SeidInfo {
+                seid: 2,
+                in_use: false,
+                media_type: MEDIA_TYPE_AUDIO,
+                tsep: TSEP_SOURCE,
+            }
+            .encode()
+            .to_vec(),
+        });
+        let gac_tl = extract_signaling(&mgr.on_channel_data(h3, sig_cid_3, &disc_rsp))[0]
+            .2
+            .transaction_label;
+        let gac_rsp = encode_signaling(&SignalingMessage {
+            transaction_label: gac_tl,
+            message_type: MessageType::ResponseAccept,
+            signal_id: SignalId::GetAllCapabilities,
+            params: encode_capabilities(&sbc_caps(valid_sbc_44k_joint_stereo())),
+        });
+        let sc_tl = extract_signaling(&mgr.on_channel_data(h3, sig_cid_3, &gac_rsp))[0]
+            .2
+            .transaction_label;
+        let sc_rsp = encode_signaling(&SignalingMessage {
+            transaction_label: sc_tl,
+            message_type: MessageType::ResponseAccept,
+            signal_id: SignalId::SetConfiguration,
+            params: Vec::new(),
+        });
+        let open_tl = extract_signaling(&mgr.on_channel_data(h3, sig_cid_3, &sc_rsp))[0]
+            .2
+            .transaction_label;
+        let open_rsp = encode_signaling(&SignalingMessage {
+            transaction_label: open_tl,
+            message_type: MessageType::ResponseAccept,
+            signal_id: SignalId::Open,
+            params: Vec::new(),
+        });
+        let open_media_actions = mgr.on_channel_data(h3, sig_cid_3, &open_rsp);
+        assert!(open_media_actions.contains(&AvdtpAction::OpenL2capChannel {
+            handle: h3,
+            psm: PSM_AVDTP,
+        }));
+        assert_eq!(mgr.sep_state(h3), SepState::Open);
+
+        let media_fail = mgr.on_channel_open_failed(h3, 0x0044);
+        assert!(media_fail.contains(&AvdtpAction::StreamClosed { handle: h3 }));
+        assert!(
+            media_fail
+                .iter()
+                .any(|a| matches!(a, AvdtpAction::StatusChanged(_)))
+        );
+        assert_eq!(mgr.sep_state(h3), SepState::Idle);
+        assert_eq!(mgr.active_config(h3), None);
     }
 }
