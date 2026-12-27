@@ -1,6 +1,7 @@
 # Dokumen Desain: Bluetooth Audio Receiver untuk macOS
 
-- **Status:** `FINAL DRAFT — Keputusan Terbuka Dikunci, Menunggu ACC Final Syahril`
+- **Status:** `APPROVED — ACC Syahril (27 Desember 2026)`
+- **Lisensi:** `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`)
 - **Tanggal:** 27 Desember 2026
 - **Sumber kebenaran:** `HANDOFF.md`, `RISET.md`, `AGENTS.md`, dan hasil probe M0 di `hci-probe/`
 

@@ -6,7 +6,7 @@ Dokumen ini mencatat seluruh repositori, spesifikasi, dan crate Rust yang menjad
 
 - Inti stack Bluetooth Classic (`hci`, `pairing`, `l2cap`, `sdp`, `avdtp`) ditulis sendiri dari spesifikasi resmi Bluetooth SIG.
 - Referensi berlisensi *copyleft* — seperti driver kernel Linux `btusb.c` (`GPL-2.0`) — **hanya dirujuk untuk fakta perilaku hardware/quirk** (daftar opcode yang bermasalah pada klon CSR8510). Tidak ada kode GPL yang disalin ke repositori ini.
-- Pilihan lisensi repositori ini menunggu keputusan Syahril (file `LICENSE` belum dibuat).
+- Repositori ini berlisensi ganda `MIT OR Apache-2.0` (lihat `LICENSE-MIT` dan `LICENSE-APACHE`).
 
 ---
 
@@ -46,3 +46,4 @@ Dokumen ini mencatat seluruh repositori, spesifikasi, dan crate Rust yang menjad
 |---|---|---|---|
 | **`nanoaudio-sbc`** (`AlixANNERAUD/nanoaudio`) | https://github.com/AlixANNERAUD/nanoaudio | MIT | Decoder SBC pure-Rust (`no_std`). |
 | **`bt-classic-sbc`** (`MatMaul/bt-classic-rs`) | https://github.com/MatMaul/bt-classic-rs | MIT OR Apache-2.0 | Decoder SBC fixed-point, *allocation-free*, dapat dipakai standalone. |
+
