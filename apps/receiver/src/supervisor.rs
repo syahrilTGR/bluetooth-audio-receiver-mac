@@ -7,7 +7,8 @@
 //! `crate::runtime::run_dongle_session`.
 
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -111,6 +112,7 @@ enum LogicState {
 pub struct SupervisorLogic {
     state: LogicState,
     status: DongleStatus,
+    consecutive_failures: u32,
 }
 
 impl SupervisorLogic {
@@ -121,11 +123,13 @@ impl SupervisorLogic {
                     deadline_ms: now_ms.saturating_add(SETTLE_DELAY_MS),
                 },
                 status: DongleStatus::Settling,
+                consecutive_failures: 0,
             }
         } else {
             Self {
                 state: LogicState::NotPlugged,
                 status: DongleStatus::NotPlugged,
+                consecutive_failures: 0,
             }
         }
     }
@@ -167,11 +171,21 @@ impl SupervisorLogic {
         reason: Option<String>,
         dongle_still_present: bool,
         now_ms: u64,
+        session_was_ready: bool,
     ) -> Vec<SupervisorAction> {
+        if session_was_ready {
+            self.consecutive_failures = 0;
+        }
         if dongle_still_present {
             let msg = reason.unwrap_or_else(|| "sesi Bluetooth berakhir".to_owned());
+            // Exponential backoff (2s, 4s, 8s, 16s, cap 30s) so a permanent
+            // error (malformed store, claim failure) does not spin forever;
+            // a session that reached Ready resets it (sleep/wake recovery).
+            let shift = self.consecutive_failures.min(4);
+            let delay_ms = (SLEEP_RECOVERY_RETRY_MS << shift).min(30_000);
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
             self.state = LogicState::RetryWait {
-                deadline_ms: now_ms.saturating_add(SLEEP_RECOVERY_RETRY_MS),
+                deadline_ms: now_ms.saturating_add(delay_ms),
             };
             self.status = DongleStatus::Error(msg.clone());
             vec![SupervisorAction::EmitStatus(DongleStatus::Error(msg))]
@@ -298,11 +312,22 @@ fn supervisor_loop(
             .contains(&SupervisorAction::OpenSession)
         {
             emit_store_snapshot(audio_enabled, DongleStatus::Initializing, &on_snapshot);
-            let cfg = SessionConfig {
+            let mut cfg = SessionConfig {
                 wav_path: wav_path.clone(),
                 audio_enabled,
             };
-            let exit = run_dongle_session(&cfg, &cmd_rx, &on_snapshot);
+            let session_ready = Arc::new(AtomicBool::new(false));
+            let ready_flag = Arc::clone(&session_ready);
+            let exit = run_dongle_session(&mut cfg, &cmd_rx, &|snapshot: UiSnapshot| {
+                if snapshot.dongle == DongleStatus::Ready {
+                    ready_flag.store(true, Ordering::Release);
+                }
+                on_snapshot(snapshot);
+            });
+            // Adopt config changes made inside the session (audio on/off,
+            // wav start/stop) so they survive dongle replug.
+            wav_path = cfg.wav_path;
+            audio_enabled = cfg.audio_enabled;
             match exit {
                 SessionExit::ShutdownRequested => break,
                 SessionExit::DongleDisconnected(msg) | SessionExit::Error(msg) => {
@@ -310,7 +335,12 @@ fn supervisor_loop(
                     // physical presence is re-checked authoritatively below.
                     while watcher.rx().try_recv().is_ok() {}
                     let present = has_csr_dongle_connected().unwrap_or(false);
-                    let actions = logic.on_session_ended(Some(msg), present, now_ms(start));
+                    let actions = logic.on_session_ended(
+                        Some(msg),
+                        present,
+                        now_ms(start),
+                        session_ready.load(Ordering::Acquire),
+                    );
                     for action in actions {
                         if let SupervisorAction::EmitStatus(status) = action {
                             emit_store_snapshot(audio_enabled, status, &on_snapshot);
@@ -406,7 +436,7 @@ mod tests {
     fn supervisor_logic_retries_after_2s_when_session_errors_with_dongle_still_present() {
         let mut logic = SupervisorLogic::new(true, 0);
         assert_eq!(logic.tick(250), vec![SupervisorAction::OpenSession]);
-        let actions = logic.on_session_ended(Some("I/O error".to_owned()), true, 1_000);
+        let actions = logic.on_session_ended(Some("I/O error".to_owned()), true, 1_000, false);
         assert_eq!(
             actions,
             vec![SupervisorAction::EmitStatus(DongleStatus::Error(
@@ -422,7 +452,7 @@ mod tests {
     fn supervisor_logic_stays_not_plugged_after_unplug_until_replugged() {
         let mut logic = SupervisorLogic::new(true, 0);
         assert_eq!(logic.tick(250), vec![SupervisorAction::OpenSession]);
-        let actions = logic.on_session_ended(Some("unplugged".to_owned()), false, 1_000);
+        let actions = logic.on_session_ended(Some("unplugged".to_owned()), false, 1_000, false);
         assert_eq!(
             actions,
             vec![SupervisorAction::EmitStatus(DongleStatus::NotPlugged)]
@@ -478,5 +508,22 @@ mod tests {
             None,
             Some(addr)
         ));
+    }
+
+    #[test]
+    fn supervisor_logic_backoff_grows_caps_and_resets_after_ready_session() {
+        let mut logic = SupervisorLogic::new(true, 0);
+        assert_eq!(logic.tick(250), vec![SupervisorAction::OpenSession]);
+        // Consecutive failures: 2s, 4s, 8s, 16s, then cap 30s.
+        let mut now = 1_000u64;
+        for expected_delay in [2_000u64, 4_000, 8_000, 16_000, 30_000, 30_000] {
+            logic.on_session_ended(Some("boom".into()), true, now, false);
+            assert_eq!(logic.next_deadline_ms(), Some(now + expected_delay));
+            now += expected_delay;
+            assert_eq!(logic.tick(now), vec![SupervisorAction::OpenSession]);
+        }
+        // A session that reached Ready resets the backoff to 2s.
+        logic.on_session_ended(Some("sleep wake".into()), true, now, true);
+        assert_eq!(logic.next_deadline_ms(), Some(now + 2_000));
     }
 }

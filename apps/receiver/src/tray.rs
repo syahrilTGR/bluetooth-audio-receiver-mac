@@ -284,7 +284,19 @@ impl TrayApp {
             "quit" => {
                 tracing::info!("quit requested from menu bar; shutting down");
                 if let Some(supervisor) = self.supervisor.take() {
-                    supervisor.shutdown();
+                    // Never freeze the menu bar: graceful shutdown gets ~2s,
+                    // then we exit anyway (USB teardown is best-effort).
+                    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+                    std::thread::spawn(move || {
+                        supervisor.shutdown();
+                        let _ = done_tx.send(());
+                    });
+                    if done_rx
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .is_err()
+                    {
+                        tracing::warn!("supervisor shutdown timed out after 2s; exiting anyway");
+                    }
                 }
                 event_loop.exit();
             }

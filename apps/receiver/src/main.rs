@@ -280,6 +280,86 @@ fn run_cli(args: CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Single-instance guard: an atomic pidfile in Application Support. A second
+/// copy (LaunchAgent + manual double-click, or `--cli` while the menu bar
+/// app runs) is refused instead of fighting over the USB dongle. Stale locks
+/// from dead processes are reclaimed.
+struct InstanceLock {
+    path: PathBuf,
+}
+
+impl InstanceLock {
+    fn acquire(path: &std::path::Path) -> Result<Self, String> {
+        use std::io::Write;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+        }
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(Self {
+                        path: path.to_path_buf(),
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let holder_pid = std::fs::read_to_string(path)
+                        .ok()
+                        .and_then(|raw| raw.trim().parse::<u32>().ok());
+                    let holder_alive = holder_pid.is_some_and(|pid| {
+                        std::process::Command::new("/bin/kill")
+                            .args(["-0", &pid.to_string()])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .is_ok_and(|status| status.success())
+                    });
+                    if holder_alive {
+                        return Err(format!(
+                            "Syahril Mac Receiver sudah berjalan (pid {}); kopi kedua ditolak",
+                            holder_pid.unwrap_or_default()
+                        ));
+                    }
+                    // Stale lock: reclaim and retry once.
+                    let _ = std::fs::remove_file(path);
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "failed to create instance lock {}: {err}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Err("failed to acquire instance lock".to_owned())
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        if let Ok(raw) = std::fs::read_to_string(&self.path) {
+            if raw.trim() == std::process::id().to_string() {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+fn default_instance_lock_path() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME environment variable is not set".to_owned())?;
+    Ok(home
+        .join("Library/Application Support/local.syahril.bt-audio-receiver")
+        .join("instance.lock"))
+}
+
 fn init_logging(cli_mode: bool) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     if cli_mode {
@@ -289,6 +369,13 @@ fn init_logging(cli_mode: bool) {
     // Menu bar mode: log to ~/Library/Logs/local.syahril.bt-audio-receiver.log
     // (append), falling back to stderr if the file cannot be opened.
     let log_file = launch_agent::default_log_path().and_then(|path| {
+        // Bound log growth: rotate once past ~5 MB (single generation).
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > 5_000_000 {
+                let rotated = path.with_extension("log.1");
+                let _ = std::fs::rename(&path, &rotated);
+            }
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
@@ -327,6 +414,14 @@ fn main() -> ExitCode {
         }
     };
     init_logging(args.cli_mode);
+    let _instance_lock =
+        match default_instance_lock_path().and_then(|path| InstanceLock::acquire(&path)) {
+            Ok(lock) => lock,
+            Err(err) => {
+                tracing::error!("{err}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     let result = if args.cli_mode {
         run_cli(args)
@@ -482,5 +577,31 @@ mod tests {
         );
         assert!(!parse_args(std::iter::empty::<&str>()).unwrap().cli_mode);
         assert!(parse_args(["--cli=1"]).is_err());
+    }
+
+    #[test]
+    fn instance_lock_blocks_second_holder_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "bt-receiver-instance-lock-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("instance.lock");
+
+        let first = InstanceLock::acquire(&path).expect("first acquire");
+        assert!(
+            InstanceLock::acquire(&path).is_err(),
+            "second holder must be refused"
+        );
+        drop(first);
+        let second = InstanceLock::acquire(&path).expect("acquire after release");
+        drop(second);
+
+        // Stale lock from a dead pid is reclaimed.
+        std::fs::write(&path, "999999").unwrap();
+        let third = InstanceLock::acquire(&path).expect("stale lock reclaimed");
+        drop(third);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -442,30 +442,52 @@ fn send_hci_command(usb: &UsbTransport, cmd: &HciCommand) -> Result<Flow, String
     }
 }
 
-fn run_controller_init(usb: &UsbTransport) -> Result<Option<ControllerInfo>, String> {
+enum InitOutcome {
+    Ready(ControllerInfo),
+    Disconnected,
+    Shutdown,
+    Failed(String),
+}
+
+fn run_controller_init(
+    usb: &UsbTransport,
+    cmd_rx: &mpsc::Receiver<SupervisorCommand>,
+    pending: &mut VecDeque<SupervisorCommand>,
+) -> InitOutcome {
     let mut init = ControllerInit::new(LOCAL_NAME.to_owned(), DEFAULT_COD);
     let first_cmd = init.start();
-    if matches!(send_hci_command(usb, &first_cmd)?, Flow::ExitClean) {
-        return Ok(None);
+    match send_hci_command(usb, &first_cmd) {
+        Ok(Flow::Continue) => {}
+        Ok(Flow::ExitClean) => return InitOutcome::Disconnected,
+        Err(err) => return InitOutcome::Failed(err),
     }
 
     let deadline = Instant::now() + INIT_TIMEOUT;
     loop {
         if Instant::now() >= deadline {
-            return Err("controller initialization timed out".to_owned());
+            return InitOutcome::Failed("controller initialization timed out".to_owned());
+        }
+        // Stay responsive to Shutdown during init (up to INIT_TIMEOUT);
+        // other commands are queued for the session loop.
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(SupervisorCommand::Shutdown) => return InitOutcome::Shutdown,
+                Ok(cmd) => pending.push_back(cmd),
+                Err(_) => break,
+            }
         }
 
         match usb.rx().recv_timeout(RX_POLL_TIMEOUT) {
             Ok(UsbRxPacket::Event(raw)) => match decode_event(&raw) {
                 Ok(ev) => match init.on_event(&ev) {
-                    Some(InitStatus::Pending(next_cmd)) => {
-                        if matches!(send_hci_command(usb, &next_cmd)?, Flow::ExitClean) {
-                            return Ok(None);
-                        }
-                    }
-                    Some(InitStatus::Ready(info)) => return Ok(Some(info)),
+                    Some(InitStatus::Pending(next_cmd)) => match send_hci_command(usb, &next_cmd) {
+                        Ok(Flow::Continue) => {}
+                        Ok(Flow::ExitClean) => return InitOutcome::Disconnected,
+                        Err(err) => return InitOutcome::Failed(err),
+                    },
+                    Some(InitStatus::Ready(info)) => return InitOutcome::Ready(info),
                     Some(InitStatus::Failed { step, status }) => {
-                        return Err(format!(
+                        return InitOutcome::Failed(format!(
                             "controller init failed at step {step} with HCI status 0x{status:02X}"
                         ));
                     }
@@ -482,12 +504,12 @@ fn run_controller_init(usb: &UsbTransport) -> Result<Option<ControllerInfo>, Str
             }
             Ok(UsbRxPacket::Disconnected(msg)) => {
                 tracing::warn!(reason = %msg, "USB dongle disconnected during init");
-                return Ok(None);
+                return InitOutcome::Disconnected;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 tracing::warn!("USB event channel closed during init");
-                return Ok(None);
+                return InitOutcome::Disconnected;
             }
         }
     }
@@ -1241,8 +1263,23 @@ fn build_snapshot(
     }
 }
 
+/// A peer that connected during the pairing window but never paired (or
+/// whose pairing was cancelled) must not lock the receiver forever: once
+/// pairing is closed, an unknown + unencrypted active peer is disconnected.
+/// Known peers mid-authentication and encrypted peers are left alone.
+pub fn should_disconnect_unknown_peer(
+    pairing_open: bool,
+    active_peer: Option<(BdAddr, bool)>,
+    known: &[BdAddr],
+) -> bool {
+    match active_peer {
+        Some((addr, encrypted)) => !pairing_open && !encrypted && !known.contains(&addr),
+        None => false,
+    }
+}
+
 pub fn run_dongle_session(
-    cfg: &SessionConfig,
+    cfg: &mut SessionConfig,
     cmd_rx: &mpsc::Receiver<SupervisorCommand>,
     on_snapshot: &impl Fn(UiSnapshot),
 ) -> SessionExit {
@@ -1277,15 +1314,20 @@ pub fn run_dongle_session(
     };
     let endpoints = usb.endpoints();
 
-    let info = match run_controller_init(&usb) {
-        Ok(Some(info)) => info,
-        Ok(None) => {
+    let mut pending_commands: VecDeque<SupervisorCommand> = VecDeque::new();
+    let info = match run_controller_init(&usb, cmd_rx, &mut pending_commands) {
+        InitOutcome::Ready(info) => info,
+        InitOutcome::Disconnected => {
             usb.shutdown(false);
             return SessionExit::DongleDisconnected(
                 "dongle disconnected during controller init".to_owned(),
             );
         }
-        Err(err) => {
+        InitOutcome::Shutdown => {
+            usb.shutdown(true);
+            return SessionExit::ShutdownRequested;
+        }
+        InitOutcome::Failed(err) => {
             usb.shutdown(false);
             return SessionExit::Error(err);
         }
@@ -1318,6 +1360,7 @@ pub fn run_dongle_session(
     let sdp = SdpServer::default_a2dp_sink();
     let start = Instant::now();
     let mut pairing_deadline_ms: Option<u64> = None;
+    let mut disconnect_requested_for: Option<ConnHandle> = None;
     let mut last_snapshot: Option<UiSnapshot> = None;
 
     let initial_actions = pairing.on_controller_ready(now_ms(start));
@@ -1356,6 +1399,36 @@ pub fn run_dongle_session(
         if last_snapshot.as_ref() != Some(&snapshot) {
             on_snapshot(snapshot.clone());
             last_snapshot = Some(snapshot);
+        }
+
+        // Lockout guard: foreign unencrypted peer after pairing closed.
+        {
+            let known_addrs: Vec<BdAddr> =
+                pairing.known_devices().iter().map(|p| p.bd_addr).collect();
+            let active = pairing.active_peer();
+            if let Some((handle, addr, encrypted)) = active {
+                if should_disconnect_unknown_peer(
+                    pairing.is_pairing_open(),
+                    Some((addr, encrypted)),
+                    &known_addrs,
+                ) && disconnect_requested_for != Some(handle)
+                {
+                    tracing::warn!(
+                        %addr,
+                        "disconnecting unknown unencrypted peer (pairing closed)"
+                    );
+                    disconnect_requested_for = Some(handle);
+                    cmd_queue.enqueue(HciCommand::Disconnect {
+                        handle,
+                        reason: 0x13,
+                    });
+                    if matches!(drain_cmd_queue(&mut cmd_queue, &usb), Flow::ExitClean) {
+                        break 'event_loop SessionExit::DongleDisconnected(
+                            "USB send failed (disconnect unknown peer)".to_owned(),
+                        );
+                    }
+                }
+            }
         }
 
         match usb.rx().recv_timeout(RX_POLL_TIMEOUT) {
@@ -1534,7 +1607,11 @@ pub fn run_dongle_session(
         }
 
         loop {
-            match cmd_rx.try_recv() {
+            let next_cmd = match pending_commands.pop_front() {
+                Some(cmd) => Ok(cmd),
+                None => cmd_rx.try_recv(),
+            };
+            match next_cmd {
                 Ok(SupervisorCommand::Shutdown) => {
                     tracing::info!("shutdown requested; ending session gracefully");
                     break 'event_loop SessionExit::ShutdownRequested;
@@ -1655,10 +1732,12 @@ pub fn run_dongle_session(
                             .unwrap_or("none"),
                         "WAV recording target updated"
                     );
+                    cfg.wav_path = path.clone();
                     media.set_wav_path(path);
                 }
                 Ok(SupervisorCommand::SetAudioEnabled(enabled)) => {
                     tracing::info!(enabled, "live audio playback toggled");
+                    cfg.audio_enabled = enabled;
                     media.set_audio_enabled(enabled);
                 }
                 Ok(SupervisorCommand::RequestStatus) => {
@@ -2366,5 +2445,37 @@ mod tests {
         tracker.on_connection_complete(0x00, handle_b, addr_b);
         assert!(!tracker.is_outbound(handle_b));
         assert!(!tracker.is_outbound(handle_a));
+    }
+
+    #[test]
+    fn unknown_unencrypted_peer_is_disconnected_only_when_pairing_closed() {
+        let known = BdAddr::from_str_colon(ADDR_A).unwrap();
+        let foreign = BdAddr::from_str_colon(ADDR_B).unwrap();
+        // Pairing closed + foreign + unencrypted -> disconnect.
+        assert!(should_disconnect_unknown_peer(
+            false,
+            Some((foreign, false)),
+            &[known]
+        ));
+        // Pairing still open -> leave it (may be mid-pairing).
+        assert!(!should_disconnect_unknown_peer(
+            true,
+            Some((foreign, false)),
+            &[known]
+        ));
+        // Known peer mid-auth -> leave it.
+        assert!(!should_disconnect_unknown_peer(
+            false,
+            Some((known, false)),
+            &[known]
+        ));
+        // Encrypted foreign (paired, key persisted) -> leave it.
+        assert!(!should_disconnect_unknown_peer(
+            false,
+            Some((foreign, true)),
+            &[known]
+        ));
+        // No active peer -> nothing to do.
+        assert!(!should_disconnect_unknown_peer(false, None, &[known]));
     }
 }
