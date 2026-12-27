@@ -26,6 +26,9 @@ pub const SECURITY_PENDING_TIMEOUT_MS: u64 = 5_000;
 /// Minimum allowed L2CAP Basic Mode MTU (BT Core Spec Vol 3, Part A, §5.1).
 const MIN_L2CAP_MTU: u16 = 48;
 
+/// Maximum number of MTU renegotiation retries after `UnacceptableParams`.
+const MAX_CONFIG_RETRIES: u8 = 1;
+
 /// First dynamically allocated L2CAP CID (BT Core Spec Vol 3, Part A, §2.1).
 const MIN_DYNAMIC_CID: u16 = 0x0040;
 
@@ -67,6 +70,13 @@ pub enum L2capAction {
         psm: u16,
         local_cid: u16,
     },
+    /// Outbound channel open request was rejected by the peer.
+    ChannelOpenFailed {
+        handle: ConnHandle,
+        psm: u16,
+        local_cid: u16,
+        result: ConnResult,
+    },
     /// Diagnostic status message for unexpected or malformed signaling traffic.
     StatusChanged(String),
 }
@@ -74,6 +84,7 @@ pub enum L2capAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChannelState {
     PendingSecurity { req_id: u8, deadline_ms: u64 },
+    WaitConnectRsp { req_id: u8 },
     Config {
         local_configured: bool,
         remote_configured: bool,
@@ -87,6 +98,8 @@ struct Channel {
     local_cid: u16,
     remote_cid: u16,
     peer_mtu: u16,
+    local_config_id: Option<u8>,
+    config_retries: u8,
     state: ChannelState,
 }
 
@@ -159,7 +172,7 @@ fn push_channel_open_accept(
     local_cid: u16,
     remote_cid: u16,
     actions: &mut Vec<L2capAction>,
-) {
+) -> u8 {
     actions.push(send_sig(
         handle,
         &SigCommand::ConnectionResponse {
@@ -180,6 +193,33 @@ fn push_channel_open_accept(
             options: vec![ConfigOption::Mtu(DEFAULT_L2CAP_MTU)],
         },
     ));
+    cfg_req_id
+}
+
+fn disconnect_channel(
+    handle: ConnHandle,
+    state: &mut HandleState,
+    ch: Channel,
+    actions: &mut Vec<L2capAction>,
+) {
+    if ch.remote_cid != 0 {
+        let disc_id = state.alloc_sig_id();
+        actions.push(send_sig(
+            handle,
+            &SigCommand::DisconnectionRequest {
+                id: disc_id,
+                dest_cid: ch.remote_cid,
+                source_cid: ch.local_cid,
+            },
+        ));
+    }
+    if ch.state == ChannelState::Open {
+        actions.push(L2capAction::ChannelClosed {
+            handle,
+            psm: ch.psm,
+            local_cid: ch.local_cid,
+        });
+    }
 }
 
 fn reject_pending_channels(
@@ -296,13 +336,15 @@ impl L2capManager {
                 .collect();
 
             for (local_cid, req_id, remote_cid) in pending {
+                let cfg_req_id =
+                    push_channel_open_accept(handle, state, req_id, local_cid, remote_cid, &mut actions);
                 if let Some(ch) = state.channels.get_mut(&local_cid) {
+                    ch.local_config_id = Some(cfg_req_id);
                     ch.state = ChannelState::Config {
                         local_configured: false,
                         remote_configured: false,
                     };
                 }
-                push_channel_open_accept(handle, state, req_id, local_cid, remote_cid, &mut actions);
             }
             return actions;
         }
@@ -322,6 +364,81 @@ impl L2capManager {
             .collect();
         reject_pending_channels(handle, state, &pending_cids, &mut actions);
 
+        let avdtp_cids: Vec<u16> = state
+            .channels
+            .values()
+            .filter_map(|ch| {
+                if ch.psm == PSM_AVDTP
+                    && matches!(
+                        ch.state,
+                        ChannelState::WaitConnectRsp { .. }
+                            | ChannelState::Config { .. }
+                            | ChannelState::Open
+                    )
+                {
+                    Some(ch.local_cid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for cid in avdtp_cids {
+            if let Some(ch) = state.channels.remove(&cid) {
+                disconnect_channel(handle, state, ch, &mut actions);
+            }
+        }
+
+        actions
+    }
+
+    pub fn open_channel(&mut self, handle: ConnHandle, psm: u16) -> Vec<L2capAction> {
+        let handle = ConnHandle::new(handle.raw());
+        if psm == PSM_AVDTP && !self.is_encrypted(handle) {
+            return vec![L2capAction::RequestEncryption { handle }];
+        }
+
+        let state = self
+            .handles
+            .entry(handle.raw())
+            .or_insert_with(HandleState::new);
+        let Some(local_cid) = state.alloc_cid() else {
+            return vec![L2capAction::StatusChanged(format!(
+                "no L2CAP CIDs available for outbound PSM 0x{psm:04x} on handle 0x{:04x}",
+                handle.raw()
+            ))];
+        };
+        let req_id = state.alloc_sig_id();
+        state.channels.insert(
+            local_cid,
+            Channel {
+                psm,
+                local_cid,
+                remote_cid: 0,
+                peer_mtu: DEFAULT_L2CAP_MTU,
+                local_config_id: None,
+                config_retries: 0,
+                state: ChannelState::WaitConnectRsp { req_id },
+            },
+        );
+        vec![send_sig(
+            handle,
+            &SigCommand::ConnectionRequest {
+                id: req_id,
+                psm,
+                source_cid: local_cid,
+            },
+        )]
+    }
+
+    pub fn close_channel(&mut self, handle: ConnHandle, local_cid: u16) -> Vec<L2capAction> {
+        let handle = ConnHandle::new(handle.raw());
+        let mut actions = Vec::new();
+        let Some(state) = self.handles.get_mut(&handle.raw()) else {
+            return actions;
+        };
+        if let Some(ch) = state.channels.remove(&local_cid) {
+            disconnect_channel(handle, state, ch, &mut actions);
+        }
         actions
     }
 
@@ -433,6 +550,13 @@ impl L2capManager {
                 psm,
                 source_cid,
             } => self.handle_connection_request(handle, id, psm, source_cid, now_ms, actions),
+            SigCommand::ConnectionResponse {
+                id,
+                dest_cid,
+                source_cid,
+                result,
+                ..
+            } => self.handle_connection_response(handle, id, dest_cid, source_cid, result, actions),
             SigCommand::ConfigurationRequest {
                 id,
                 dest_cid,
@@ -440,11 +564,20 @@ impl L2capManager {
                 options,
             } => self.handle_configuration_request(handle, id, dest_cid, flags, options, actions),
             SigCommand::ConfigurationResponse {
+                id,
                 source_cid,
                 flags,
                 result,
-                ..
-            } => self.handle_configuration_response(handle, source_cid, flags, result, actions),
+                options,
+            } => self.handle_configuration_response(
+                handle,
+                id,
+                source_cid,
+                flags,
+                result,
+                options,
+                actions,
+            ),
             SigCommand::DisconnectionRequest {
                 id,
                 dest_cid,
@@ -456,8 +589,7 @@ impl L2capManager {
                     handle.raw()
                 )));
             }
-            SigCommand::ConnectionResponse { .. }
-            | SigCommand::DisconnectionResponse { .. }
+            SigCommand::DisconnectionResponse { .. }
             | SigCommand::EchoResponse { .. }
             | SigCommand::InformationResponse { .. } => {}
         }
@@ -512,6 +644,8 @@ impl L2capManager {
                     local_cid,
                     remote_cid: source_cid,
                     peer_mtu: DEFAULT_L2CAP_MTU,
+                    local_config_id: None,
+                    config_retries: 0,
                     state: ChannelState::PendingSecurity {
                         req_id: id,
                         deadline_ms: now_ms.saturating_add(SECURITY_PENDING_TIMEOUT_MS),
@@ -532,6 +666,8 @@ impl L2capManager {
             return;
         }
 
+        let cfg_req_id =
+            push_channel_open_accept(handle, state, id, local_cid, source_cid, actions);
         state.channels.insert(
             local_cid,
             Channel {
@@ -539,13 +675,83 @@ impl L2capManager {
                 local_cid,
                 remote_cid: source_cid,
                 peer_mtu: DEFAULT_L2CAP_MTU,
+                local_config_id: Some(cfg_req_id),
+                config_retries: 0,
                 state: ChannelState::Config {
                     local_configured: false,
                     remote_configured: false,
                 },
             },
         );
-        push_channel_open_accept(handle, state, id, local_cid, source_cid, actions);
+    }
+
+    fn handle_connection_response(
+        &mut self,
+        handle: ConnHandle,
+        id: u8,
+        dest_cid: u16,
+        source_cid: u16,
+        result: ConnResult,
+        actions: &mut Vec<L2capAction>,
+    ) {
+        let Some(state) = self.handles.get_mut(&handle.raw()) else {
+            return;
+        };
+        let matches_pending = state
+            .channels
+            .get(&source_cid)
+            .is_some_and(|ch| matches!(ch.state, ChannelState::WaitConnectRsp { req_id } if req_id == id));
+        if !matches_pending {
+            return;
+        }
+
+        match result {
+            ConnResult::Pending => {
+                if dest_cid != 0 {
+                    if let Some(ch) = state.channels.get_mut(&source_cid) {
+                        ch.remote_cid = dest_cid;
+                    }
+                }
+            }
+            ConnResult::Success => {
+                if dest_cid == 0 {
+                    state.channels.remove(&source_cid);
+                    actions.push(L2capAction::StatusChanged(format!(
+                        "L2CAP ConnectionResponse(Success) had null dest_cid for local CID 0x{source_cid:04x} on handle 0x{:04x}",
+                        handle.raw()
+                    )));
+                    return;
+                }
+                let cfg_req_id = state.alloc_sig_id();
+                if let Some(ch) = state.channels.get_mut(&source_cid) {
+                    ch.remote_cid = dest_cid;
+                    ch.local_config_id = Some(cfg_req_id);
+                    ch.state = ChannelState::Config {
+                        local_configured: false,
+                        remote_configured: false,
+                    };
+                }
+                actions.push(send_sig(
+                    handle,
+                    &SigCommand::ConfigurationRequest {
+                        id: cfg_req_id,
+                        dest_cid,
+                        flags: 0x0000,
+                        options: vec![ConfigOption::Mtu(DEFAULT_L2CAP_MTU)],
+                    },
+                ));
+            }
+            failure => {
+                if let Some(ch) = state.channels.remove(&source_cid) {
+                    actions.push(L2capAction::ChannelOpenFailed {
+                        handle,
+                        psm: ch.psm,
+                        local_cid: ch.local_cid,
+                        result: failure,
+                    });
+                }
+            }
+        }
     }
 
     fn handle_configuration_request(
@@ -573,7 +779,10 @@ impl L2capManager {
             return;
         };
 
-        if matches!(channel.state, ChannelState::PendingSecurity { .. }) {
+        if matches!(
+            channel.state,
+            ChannelState::PendingSecurity { .. } | ChannelState::WaitConnectRsp { .. }
+        ) {
             actions.push(send_sig(
                 handle,
                 &SigCommand::CommandReject {
@@ -672,19 +881,18 @@ impl L2capManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_configuration_response(
         &mut self,
         handle: ConnHandle,
+        id: u8,
         source_cid: u16,
         flags: u16,
         result: ConfigResult,
+        options: Vec<ConfigOption>,
         actions: &mut Vec<L2capAction>,
     ) {
-        let Some(channel) = self
-            .handles
-            .get_mut(&handle.raw())
-            .and_then(|state| state.channels.get_mut(&source_cid))
-        else {
+        let Some(state) = self.handles.get_mut(&handle.raw()) else {
             actions.push(L2capAction::StatusChanged(format!(
                 "L2CAP ConfigResponse for unknown CID 0x{source_cid:04x} on handle 0x{:04x}",
                 handle.raw()
@@ -692,7 +900,55 @@ impl L2capManager {
             return;
         };
 
+        let Some(channel) = state.channels.get(&source_cid) else {
+            actions.push(L2capAction::StatusChanged(format!(
+                "L2CAP ConfigResponse for unknown CID 0x{source_cid:04x} on handle 0x{:04x}",
+                handle.raw()
+            )));
+            return;
+        };
+
+        if matches!(channel.local_config_id, Some(expected) if expected != id) {
+            return;
+        }
+
         if flags & CONFIG_FLAG_CONTINUATION != 0 || result == ConfigResult::Pending {
+            return;
+        }
+
+        if result == ConfigResult::UnacceptableParams {
+            let suggested_mtu = options.iter().find_map(|opt| match opt {
+                ConfigOption::Mtu(mtu) if (MIN_L2CAP_MTU..=DEFAULT_L2CAP_MTU).contains(mtu) => {
+                    Some(*mtu)
+                }
+                _ => None,
+            });
+            if let Some(mtu) = suggested_mtu {
+                if channel.config_retries < MAX_CONFIG_RETRIES
+                    && matches!(channel.state, ChannelState::Config { .. })
+                {
+                    let remote_cid = channel.remote_cid;
+                    let retry_id = state.alloc_sig_id();
+                    if let Some(ch) = state.channels.get_mut(&source_cid) {
+                        ch.config_retries += 1;
+                        ch.local_config_id = Some(retry_id);
+                    }
+                    actions.push(send_sig(
+                        handle,
+                        &SigCommand::ConfigurationRequest {
+                            id: retry_id,
+                            dest_cid: remote_cid,
+                            flags: 0x0000,
+                            options: vec![ConfigOption::Mtu(mtu)],
+                        },
+                    ));
+                    return;
+                }
+            }
+            actions.push(L2capAction::StatusChanged(format!(
+                "L2CAP ConfigResponse unacceptable for CID 0x{source_cid:04x} on handle 0x{:04x}",
+                handle.raw()
+            )));
             return;
         }
 
@@ -704,15 +960,17 @@ impl L2capManager {
             return;
         }
 
-        if let ChannelState::Config {
-            local_configured,
-            remote_configured,
-        } = &mut channel.state
-        {
-            *local_configured = true;
-            if *remote_configured {
-                channel.state = ChannelState::Open;
-                actions.push(channel_opened_action(handle, channel));
+        if let Some(channel) = state.channels.get_mut(&source_cid) {
+            if let ChannelState::Config {
+                local_configured,
+                remote_configured,
+            } = &mut channel.state
+            {
+                *local_configured = true;
+                if *remote_configured {
+                    channel.state = ChannelState::Open;
+                    actions.push(channel_opened_action(handle, channel));
+                }
             }
         }
     }
@@ -725,12 +983,13 @@ impl L2capManager {
         source_cid: u16,
         actions: &mut Vec<L2capAction>,
     ) {
-        let removed = self
+        let matches_channel = self
             .handles
-            .get_mut(&handle.raw())
-            .and_then(|state| state.channels.remove(&dest_cid));
+            .get(&handle.raw())
+            .and_then(|state| state.channels.get(&dest_cid))
+            .is_some_and(|ch| ch.remote_cid != 0 && ch.remote_cid == source_cid);
 
-        let Some(channel) = removed else {
+        if !matches_channel {
             actions.push(send_sig(
                 handle,
                 &SigCommand::CommandReject {
@@ -739,6 +998,14 @@ impl L2capManager {
                     data: invalid_cid_data(dest_cid, source_cid),
                 },
             ));
+            return;
+        }
+
+        let Some(channel) = self
+            .handles
+            .get_mut(&handle.raw())
+            .and_then(|state| state.channels.remove(&dest_cid))
+        else {
             return;
         };
 
@@ -750,11 +1017,13 @@ impl L2capManager {
                 source_cid,
             },
         ));
-        actions.push(L2capAction::ChannelClosed {
-            handle,
-            psm: channel.psm,
-            local_cid: channel.local_cid,
-        });
+        if channel.state == ChannelState::Open {
+            actions.push(L2capAction::ChannelClosed {
+                handle,
+                psm: channel.psm,
+                local_cid: channel.local_cid,
+            });
+        }
     }
 }
 
@@ -1604,5 +1873,541 @@ mod tests {
         );
         assert_eq!(actions.len(), 1);
         assert!(matches!(actions[0], L2capAction::StatusChanged(_)));
+    }
+
+    #[test]
+    fn encryption_loss_closes_open_and_configuring_avdtp_channels() {
+        let mut mgr = L2capManager::new();
+        let h = ConnHandle::new(0x0042);
+        let _ = mgr.on_encryption_change(h, 0x00, true);
+
+        let avdtp_open = open_channel(&mut mgr, h, PSM_AVDTP, 0x00B0, 672, 100);
+        let sdp_open = open_channel(&mut mgr, h, PSM_SDP, 0x00B2, 672, 110);
+
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::ConnectionRequest {
+                    id: 20,
+                    psm: PSM_AVDTP,
+                    source_cid: 0x00B1,
+                },
+            ),
+            120,
+        );
+        let avdtp_cfg = match &decode_sent_sig(&actions, h)[0] {
+            SigCommand::ConnectionResponse { dest_cid, .. } => *dest_cid,
+            other => panic!("expected ConnectionResponse, got {other:?}"),
+        };
+
+        // Also start an outbound AVDTP channel still in WaitConnectRsp (remote_cid == 0).
+        let actions = mgr.open_channel(h, PSM_AVDTP);
+        let avdtp_wait = match &decode_sent_sig(&actions, h)[0] {
+            SigCommand::ConnectionRequest { source_cid, .. } => *source_cid,
+            other => panic!("expected ConnectionRequest, got {other:?}"),
+        };
+
+        let actions = mgr.on_encryption_change(h, 0x00, false);
+        assert!(!mgr.is_encrypted(h));
+
+        let sent = decode_sent_sig(&actions, h);
+        let disc_targets: Vec<(u16, u16)> = sent
+            .iter()
+            .filter_map(|cmd| match cmd {
+                SigCommand::DisconnectionRequest {
+                    dest_cid,
+                    source_cid,
+                    ..
+                } => Some((*dest_cid, *source_cid)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(disc_targets.len(), 2);
+        assert!(disc_targets.contains(&(0x00B0, avdtp_open)));
+        assert!(disc_targets.contains(&(0x00B1, avdtp_cfg)));
+        assert!(!disc_targets.iter().any(|(_, local)| *local == avdtp_wait));
+
+        let closed: Vec<(u16, u16)> = actions
+            .iter()
+            .filter_map(|a| match a {
+                L2capAction::ChannelClosed {
+                    handle,
+                    psm,
+                    local_cid,
+                } => {
+                    assert_eq!(*handle, h);
+                    Some((*psm, *local_cid))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, vec![(PSM_AVDTP, avdtp_open)]);
+
+        assert_eq!(mgr.send_channel_data(h, avdtp_open, &[1]), None);
+        assert_eq!(mgr.send_channel_data(h, avdtp_cfg, &[1]), None);
+        assert_eq!(mgr.send_channel_data(h, avdtp_wait, &[1]), None);
+        assert_eq!(
+            mgr.send_channel_data(h, sdp_open, &[0xAA]),
+            Some(wrap_basic_pdu(0x00B2, &[0xAA]))
+        );
+    }
+
+    #[test]
+    fn disconnection_request_validates_source_cid_and_only_emits_closed_for_open() {
+        let mut mgr = L2capManager::new();
+        let h = ConnHandle::new(0x0042);
+
+        let open_cid = open_channel(&mut mgr, h, PSM_SDP, 0x00C0, 672, 100);
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::ConnectionRequest {
+                    id: 1,
+                    psm: PSM_SDP,
+                    source_cid: 0x00C1,
+                },
+            ),
+            110,
+        );
+        let cfg_cid = match &decode_sent_sig(&actions, h)[0] {
+            SigCommand::ConnectionResponse { dest_cid, .. } => *dest_cid,
+            other => panic!("expected ConnectionResponse, got {other:?}"),
+        };
+
+        // Mismatched source_cid must be rejected without removing channel.
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::DisconnectionRequest {
+                    id: 2,
+                    dest_cid: open_cid,
+                    source_cid: 0x00FF,
+                },
+            ),
+            120,
+        );
+        assert_eq!(
+            decode_sent_sig(&actions, h),
+            vec![SigCommand::CommandReject {
+                id: 2,
+                reason: RejectReason::InvalidCidInRequest,
+                data: invalid_cid_data(open_cid, 0x00FF),
+            }]
+        );
+        assert!(mgr.send_channel_data(h, open_cid, &[1]).is_some());
+
+        // Valid DisconnectionRequest on Config channel removes it without ChannelClosed.
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::DisconnectionRequest {
+                    id: 3,
+                    dest_cid: cfg_cid,
+                    source_cid: 0x00C1,
+                },
+            ),
+            130,
+        );
+        assert_eq!(
+            decode_sent_sig(&actions, h),
+            vec![SigCommand::DisconnectionResponse {
+                id: 3,
+                dest_cid: cfg_cid,
+                source_cid: 0x00C1,
+            }]
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, L2capAction::ChannelClosed { .. }))
+        );
+
+        // Second DisconnectionRequest to removed Config channel gets CommandReject.
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::DisconnectionRequest {
+                    id: 4,
+                    dest_cid: cfg_cid,
+                    source_cid: 0x00C1,
+                },
+            ),
+            140,
+        );
+        assert_eq!(
+            decode_sent_sig(&actions, h),
+            vec![SigCommand::CommandReject {
+                id: 4,
+                reason: RejectReason::InvalidCidInRequest,
+                data: invalid_cid_data(cfg_cid, 0x00C1),
+            }]
+        );
+
+        // Valid DisconnectionRequest on Open channel sends response and emits ChannelClosed.
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::DisconnectionRequest {
+                    id: 5,
+                    dest_cid: open_cid,
+                    source_cid: 0x00C0,
+                },
+            ),
+            150,
+        );
+        assert_eq!(
+            decode_sent_sig(&actions, h),
+            vec![SigCommand::DisconnectionResponse {
+                id: 5,
+                dest_cid: open_cid,
+                source_cid: 0x00C0,
+            }]
+        );
+        assert!(actions.contains(&L2capAction::ChannelClosed {
+            handle: h,
+            psm: PSM_SDP,
+            local_cid: open_cid,
+        }));
+    }
+
+    #[test]
+    fn config_response_ignores_mismatched_id_and_renegotiates_mtu_once() {
+        let mut mgr = L2capManager::new();
+        let h = ConnHandle::new(0x0042);
+
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::ConnectionRequest {
+                    id: 1,
+                    psm: PSM_SDP,
+                    source_cid: 0x00D0,
+                },
+            ),
+            0,
+        );
+        let cmds = decode_sent_sig(&actions, h);
+        let local_cid = match &cmds[0] {
+            SigCommand::ConnectionResponse { dest_cid, .. } => *dest_cid,
+            other => panic!("expected ConnectionResponse, got {other:?}"),
+        };
+        let cfg_req_id = match &cmds[1] {
+            SigCommand::ConfigurationRequest { id, .. } => *id,
+            other => panic!("expected ConfigurationRequest, got {other:?}"),
+        };
+
+        // Peer completes remote -> local config first.
+        let _ = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::ConfigurationRequest {
+                    id: 2,
+                    dest_cid: local_cid,
+                    flags: 0x0000,
+                    options: vec![ConfigOption::Mtu(672)],
+                },
+            ),
+            10,
+        );
+
+        // Mismatched ConfigurationResponse id must be ignored.
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::ConfigurationResponse {
+                    id: cfg_req_id.wrapping_add(1),
+                    source_cid: local_cid,
+                    flags: 0x0000,
+                    result: ConfigResult::Success,
+                    options: vec![],
+                },
+            ),
+            20,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(mgr.send_channel_data(h, local_cid, &[1]), None);
+
+        // First UnacceptableParams with Mtu(600) triggers exactly 1 retry with a new id.
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::ConfigurationResponse {
+                    id: cfg_req_id,
+                    source_cid: local_cid,
+                    flags: 0x0000,
+                    result: ConfigResult::UnacceptableParams,
+                    options: vec![ConfigOption::Mtu(600)],
+                },
+            ),
+            30,
+        );
+        let sent = decode_sent_sig(&actions, h);
+        assert_eq!(sent.len(), 1);
+        let retry_id = match &sent[0] {
+            SigCommand::ConfigurationRequest {
+                id,
+                dest_cid: 0x00D0,
+                flags: 0x0000,
+                options,
+            } => {
+                assert_ne!(*id, cfg_req_id);
+                assert_eq!(options, &[ConfigOption::Mtu(600)]);
+                *id
+            }
+            other => panic!("expected retry ConfigurationRequest(Mtu(600)), got {other:?}"),
+        };
+
+        // Second UnacceptableParams must stop retrying and emit StatusChanged.
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::ConfigurationResponse {
+                    id: retry_id,
+                    source_cid: local_cid,
+                    flags: 0x0000,
+                    result: ConfigResult::UnacceptableParams,
+                    options: vec![ConfigOption::Mtu(512)],
+                },
+            ),
+            40,
+        );
+        assert!(decode_sent_sig(&actions, h).is_empty());
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, L2capAction::StatusChanged(_)))
+        );
+        assert_eq!(mgr.send_channel_data(h, local_cid, &[1]), None);
+    }
+
+    #[test]
+    fn open_channel_outbound_completes_handshake_and_enforces_avdtp_encryption() {
+        let mut mgr = L2capManager::new();
+        let raw_h = ConnHandle(0xF042);
+        let h = ConnHandle::new(0x0042);
+
+        // Unencrypted AVDTP open must request encryption without sending ConnectionRequest.
+        let actions = mgr.open_channel(raw_h, PSM_AVDTP);
+        assert_eq!(actions, vec![L2capAction::RequestEncryption { handle: h }]);
+        assert!(decode_sent_sig(&actions, h).is_empty());
+
+        // After encryption, outbound open sends ConnectionRequest.
+        assert!(mgr.on_encryption_change(raw_h, 0x00, true).is_empty());
+        let actions = mgr.open_channel(raw_h, PSM_AVDTP);
+        let (req_id, local_cid) = match decode_sent_sig(&actions, h).as_slice() {
+            [SigCommand::ConnectionRequest {
+                id,
+                psm: PSM_AVDTP,
+                source_cid,
+            }] => {
+                assert!(*source_cid >= MIN_DYNAMIC_CID);
+                (*id, *source_cid)
+            }
+            other => panic!("expected ConnectionRequest(PSM_AVDTP), got {other:?}"),
+        };
+
+        // ConnectionResponse(Success) triggers ConfigurationRequest(Mtu(672)).
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                raw_h,
+                SigCommand::ConnectionResponse {
+                    id: req_id,
+                    dest_cid: 0x00E0,
+                    source_cid: local_cid,
+                    result: ConnResult::Success,
+                    status: ConnStatus::NoFurtherInfo,
+                },
+            ),
+            10,
+        );
+        let cfg_req_id = match decode_sent_sig(&actions, h).as_slice() {
+            [SigCommand::ConfigurationRequest {
+                id,
+                dest_cid: 0x00E0,
+                flags: 0x0000,
+                options,
+            }] => {
+                assert_eq!(options, &[ConfigOption::Mtu(DEFAULT_L2CAP_MTU)]);
+                *id
+            }
+            other => panic!("expected ConfigurationRequest(Mtu(672)), got {other:?}"),
+        };
+
+        // Complete dual config.
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                raw_h,
+                SigCommand::ConfigurationRequest {
+                    id: 5,
+                    dest_cid: local_cid,
+                    flags: 0x0000,
+                    options: vec![ConfigOption::Mtu(895)],
+                },
+            ),
+            20,
+        );
+        assert!(matches!(
+            decode_sent_sig(&actions, h).as_slice(),
+            [SigCommand::ConfigurationResponse {
+                result: ConfigResult::Success,
+                ..
+            }]
+        ));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, L2capAction::ChannelOpened { .. }))
+        );
+
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                raw_h,
+                SigCommand::ConfigurationResponse {
+                    id: cfg_req_id,
+                    source_cid: local_cid,
+                    flags: 0x0000,
+                    result: ConfigResult::Success,
+                    options: vec![],
+                },
+            ),
+            30,
+        );
+        assert_eq!(
+            actions,
+            vec![L2capAction::ChannelOpened {
+                handle: h,
+                psm: PSM_AVDTP,
+                local_cid,
+                remote_cid: 0x00E0,
+                peer_mtu: 895,
+            }]
+        );
+        assert_eq!(
+            mgr.send_channel_data(raw_h, local_cid, &[0x12, 0x34]),
+            Some(wrap_basic_pdu(0x00E0, &[0x12, 0x34]))
+        );
+    }
+
+    #[test]
+    fn open_channel_outbound_handles_pending_and_rejection() {
+        let mut mgr = L2capManager::new();
+        let h = ConnHandle::new(0x0042);
+        let _ = mgr.on_encryption_change(h, 0x00, true);
+
+        let actions = mgr.open_channel(h, PSM_AVDTP);
+        let (req_id, local_cid) = match decode_sent_sig(&actions, h).as_slice() {
+            [SigCommand::ConnectionRequest { id, source_cid, .. }] => (*id, *source_cid),
+            other => panic!("expected ConnectionRequest, got {other:?}"),
+        };
+
+        // Pending keeps waiting.
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::ConnectionResponse {
+                    id: req_id,
+                    dest_cid: 0x00E1,
+                    source_cid: local_cid,
+                    result: ConnResult::Pending,
+                    status: ConnStatus::AuthenticationPending,
+                },
+            ),
+            10,
+        );
+        assert!(actions.is_empty());
+
+        // Rejection removes channel and emits ChannelOpenFailed.
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::ConnectionResponse {
+                    id: req_id,
+                    dest_cid: 0,
+                    source_cid: local_cid,
+                    result: ConnResult::PsmNotSupported,
+                    status: ConnStatus::NoFurtherInfo,
+                },
+            ),
+            20,
+        );
+        assert_eq!(
+            actions,
+            vec![L2capAction::ChannelOpenFailed {
+                handle: h,
+                psm: PSM_AVDTP,
+                local_cid,
+                result: ConnResult::PsmNotSupported,
+            }]
+        );
+
+        // Channel is gone: late Success does nothing.
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::ConnectionResponse {
+                    id: req_id,
+                    dest_cid: 0x00E1,
+                    source_cid: local_cid,
+                    result: ConnResult::Success,
+                    status: ConnStatus::NoFurtherInfo,
+                },
+            ),
+            30,
+        );
+        assert!(actions.is_empty());
+        assert!(mgr.close_channel(h, local_cid).is_empty());
+    }
+
+    #[test]
+    fn close_channel_sends_disconnect_and_only_emits_closed_for_open() {
+        let mut mgr = L2capManager::new();
+        let h = ConnHandle::new(0x0042);
+
+        let open_cid = open_channel(&mut mgr, h, PSM_SDP, 0x00F0, 672, 0);
+        let actions = mgr.on_acl_pdu(
+            &sig_pdu(
+                h,
+                SigCommand::ConnectionRequest {
+                    id: 1,
+                    psm: PSM_SDP,
+                    source_cid: 0x00F1,
+                },
+            ),
+            10,
+        );
+        let cfg_cid = match &decode_sent_sig(&actions, h)[0] {
+            SigCommand::ConnectionResponse { dest_cid, .. } => *dest_cid,
+            other => panic!("expected ConnectionResponse, got {other:?}"),
+        };
+
+        let actions = mgr.close_channel(h, cfg_cid);
+        assert!(matches!(
+            decode_sent_sig(&actions, h).as_slice(),
+            [SigCommand::DisconnectionRequest {
+                dest_cid: 0x00F1,
+                source_cid,
+                ..
+            }] if *source_cid == cfg_cid
+        ));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, L2capAction::ChannelClosed { .. }))
+        );
+
+        let actions = mgr.close_channel(h, open_cid);
+        assert!(matches!(
+            decode_sent_sig(&actions, h).as_slice(),
+            [SigCommand::DisconnectionRequest {
+                dest_cid: 0x00F0,
+                source_cid,
+                ..
+            }] if *source_cid == open_cid
+        ));
+        assert!(actions.contains(&L2capAction::ChannelClosed {
+            handle: h,
+            psm: PSM_SDP,
+            local_cid: open_cid,
+        }));
     }
 }
