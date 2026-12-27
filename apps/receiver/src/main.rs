@@ -1,6 +1,8 @@
+mod launch_agent;
 mod media;
 mod runtime;
 mod supervisor;
+mod tray;
 
 use std::io::{self, BufRead};
 use std::path::PathBuf;
@@ -16,6 +18,7 @@ use tracing_subscriber::EnvFilter;
 struct CliArgs {
     wav_path: Option<PathBuf>,
     no_audio: bool,
+    cli_mode: bool,
 }
 
 fn parse_args<I, S>(args: I) -> Result<CliArgs, String>
@@ -26,6 +29,7 @@ where
     let mut iter = args.into_iter().map(Into::into);
     let mut wav_path = None;
     let mut no_audio = false;
+    let mut cli_mode = false;
 
     while let Some(arg) = iter.next() {
         if arg == "--wav" {
@@ -49,6 +53,8 @@ where
             wav_path = Some(PathBuf::from(path));
         } else if arg == "--no-audio" {
             no_audio = true;
+        } else if arg == "--cli" {
+            cli_mode = true;
         } else {
             return Err(format!(
                 "unknown argument: `{arg}` (supported: --wav <path>, --no-audio)"
@@ -56,7 +62,11 @@ where
         }
     }
 
-    Ok(CliArgs { wav_path, no_audio })
+    Ok(CliArgs {
+        wav_path,
+        no_audio,
+        cli_mode,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,19 +280,60 @@ fn run_cli(args: CliArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn main() -> ExitCode {
+fn init_logging(cli_mode: bool) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    if cli_mode {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+        return;
+    }
+    // Menu bar mode: log to ~/Library/Logs/local.syahril.bt-audio-receiver.log
+    // (append), falling back to stderr if the file cannot be opened.
+    let log_file = launch_agent::default_log_path().and_then(|path| {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|err| format!("failed to open {}: {err}", path.display()))
+    });
+    match log_file {
+        Ok(file) => {
+            let file = std::sync::Mutex::new(file);
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(move || {
+                    let guard = file.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.try_clone().expect("clone log file handle")
+                })
+                .init();
+        }
+        Err(err) => {
+            tracing_subscriber::fmt().with_env_filter(filter).init();
+            tracing::warn!(error = %err, "file logging unavailable; logging to stderr");
+        }
+    }
+}
 
+fn main() -> ExitCode {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(err) => {
-            tracing::error!("{err}");
+            eprintln!("{err}");
             return ExitCode::FAILURE;
         }
     };
+    init_logging(args.cli_mode);
 
-    match run_cli(args) {
+    let result = if args.cli_mode {
+        run_cli(args)
+    } else {
+        tray::run_menubar(args.wav_path, !args.no_audio)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!("{err}");
@@ -333,6 +384,7 @@ mod tests {
             Ok(CliArgs {
                 wav_path: None,
                 no_audio: false,
+                cli_mode: false,
             })
         );
         assert_eq!(
@@ -340,6 +392,7 @@ mod tests {
             Ok(CliArgs {
                 wav_path: Some(std::path::PathBuf::from("out.wav")),
                 no_audio: false,
+                cli_mode: false,
             })
         );
         assert_eq!(
@@ -347,6 +400,7 @@ mod tests {
             Ok(CliArgs {
                 wav_path: Some(std::path::PathBuf::from("out.wav")),
                 no_audio: false,
+                cli_mode: false,
             })
         );
         assert!(parse_args(["--wav"]).is_err());
@@ -374,6 +428,7 @@ mod tests {
             Ok(CliArgs {
                 wav_path: None,
                 no_audio: true,
+                cli_mode: false,
             })
         );
         assert_eq!(
@@ -381,6 +436,7 @@ mod tests {
             Ok(CliArgs {
                 wav_path: Some(std::path::PathBuf::from("foo.wav")),
                 no_audio: true,
+                cli_mode: false,
             })
         );
         assert_eq!(
@@ -388,6 +444,7 @@ mod tests {
             Ok(CliArgs {
                 wav_path: Some(std::path::PathBuf::from("foo.wav")),
                 no_audio: true,
+                cli_mode: false,
             })
         );
         assert!(parse_args(["--no-audio=1"]).is_err());
@@ -403,5 +460,27 @@ mod tests {
         assert!(parse_cli_command("audio").is_err());
         assert!(parse_cli_command("audio maybe").is_err());
         assert!(parse_cli_command("audio on extra").is_err());
+    }
+
+    #[test]
+    fn parse_args_supports_cli_flag_alongside_wav_and_no_audio() {
+        assert_eq!(
+            parse_args(["--cli"]),
+            Ok(CliArgs {
+                wav_path: None,
+                no_audio: false,
+                cli_mode: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["--cli", "--wav", "foo.wav", "--no-audio"]),
+            Ok(CliArgs {
+                wav_path: Some(std::path::PathBuf::from("foo.wav")),
+                no_audio: true,
+                cli_mode: true,
+            })
+        );
+        assert!(!parse_args(std::iter::empty::<&str>()).unwrap().cli_mode);
+        assert!(parse_args(["--cli=1"]).is_err());
     }
 }

@@ -11,3 +11,5 @@ bt-store.workspace = true
 bt-usb.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tray-icon = "0.29.0"
+winit = "0.30.13"
