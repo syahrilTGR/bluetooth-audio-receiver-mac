@@ -3,4 +3,5 @@
 pub mod hci;
 pub mod l2cap;
 pub mod pairing;
+pub mod sdp;
 pub mod types;
