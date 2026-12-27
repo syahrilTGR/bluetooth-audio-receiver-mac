@@ -4,6 +4,7 @@ members = [
     "crates/bt-core",
     "crates/bt-store",
     "crates/bt-usb",
+    "crates/bt-audio",
     "apps/receiver",
 ]
 exclude = ["hci-probe"]

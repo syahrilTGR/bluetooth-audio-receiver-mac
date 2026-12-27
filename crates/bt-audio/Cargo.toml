@@ -1,0 +1,12 @@
+[package]
+name = "bt-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bt-classic-sbc = "0.0.6"
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

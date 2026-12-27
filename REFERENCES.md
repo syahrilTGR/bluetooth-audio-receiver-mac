@@ -31,19 +31,19 @@ Dokumen ini mencatat seluruh repositori, spesifikasi, dan crate Rust yang menjad
 
 ---
 
-## Dependency Crate Rust yang Direncanakan (Permisif)
+## Dependency Crate Rust (Permisif)
 
 | Crate / Repo | URL | Lisensi | Kegunaan |
 |---|---|---|---|
 | **`nusb`** | https://github.com/kevinmehall/nusb | MIT OR Apache-2.0 | Transport USB userspace via IOKit di macOS, pure Rust (sudah terbukti pada `hci-probe/`). |
-| **`cpal`** | https://github.com/RustAudio/cpal | Apache-2.0 | Playback audio real-time ke output default CoreAudio. |
-| **`winit`** | https://github.com/rust-windowing/winit | Apache-2.0 | Event loop main thread macOS untuk aplikasi menu bar. |
-| **`tray-icon`** | https://github.com/tauri-apps/tray-icon | MIT OR Apache-2.0 | Ikon dan menu bar macOS. |
+| **`bt-classic-sbc` (`0.0.6`)** | https://github.com/MatMaul/bt-classic-rs | MIT OR Apache-2.0 | Decoder SBC fixed-point, `#![no_std]`, `#![deny(unsafe_code)]`, *allocation-free* (dipakai standalone pada `crates/bt-audio`). |
+| **`cpal`** | https://github.com/RustAudio/cpal | Apache-2.0 | *(Direncanakan M4)* Playback audio real-time ke output default CoreAudio. |
+| **`winit`** | https://github.com/rust-windowing/winit | Apache-2.0 | *(Direncanakan M5)* Event loop main thread macOS untuk aplikasi menu bar. |
+| **`tray-icon`** | https://github.com/tauri-apps/tray-icon | MIT OR Apache-2.0 | *(Direncanakan M5)* Ikon dan menu bar macOS. |
 
-### Kandidat Crate Decoder SBC (dipilih 1 setelah uji test vector sebelum M3)
+### Kandidat Decoder SBC yang Tidak Dipilih
 
 | Crate / Repo | URL | Lisensi | Catatan |
 |---|---|---|---|
-| **`nanoaudio-sbc`** (`AlixANNERAUD/nanoaudio`) | https://github.com/AlixANNERAUD/nanoaudio | MIT | Decoder SBC pure-Rust (`no_std`). |
-| **`bt-classic-sbc`** (`MatMaul/bt-classic-rs`) | https://github.com/MatMaul/bt-classic-rs | MIT OR Apache-2.0 | Decoder SBC fixed-point, *allocation-free*, dapat dipakai standalone. |
+| **`nanoaudio-sbc`** (`AlixANNERAUD/nanoaudio`) | https://github.com/AlixANNERAUD/nanoaudio | MIT | Dievaluasi sebagai alternatif; M3 memilih `bt-classic-sbc = "0.0.6"`. |
 
