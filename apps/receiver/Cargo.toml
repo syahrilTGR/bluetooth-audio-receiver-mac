@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bt-audio = { path = "../../crates/bt-audio" }
 bt-core.workspace = true
 bt-store.workspace = true
 bt-usb.workspace = true

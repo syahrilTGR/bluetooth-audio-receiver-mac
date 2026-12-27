@@ -1,9 +1,15 @@
+use std::collections::VecDeque;
 use std::io::{self, BufRead};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bt_audio::{AudioFormat, DecodeStats, SbcStreamDecoder, WavWriter};
+use bt_core::avdtp::codec::SbcCodecInfo;
+use bt_core::avdtp::media::parse_a2dp_sbc_packet;
+use bt_core::avdtp::{AvdtpAction, AvdtpManager};
 use bt_core::hci::codec::{decode_event, encode_command, HciCommand, HciEvent, DEFAULT_COD};
 use bt_core::hci::controller::{
     AclRxReassembler, AclTxQueue, ControllerInfo, ControllerInit, HciCmdQueue, InitStatus,
@@ -20,9 +26,374 @@ const LOCAL_NAME: &str = "Syahril Mac Receiver";
 const SUPPORTED_STORE_VERSION: u32 = 1;
 const RX_POLL_TIMEOUT: Duration = Duration::from_millis(250);
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
-const AVDTP_HEX_PREFIX_LEN: usize = 32;
+const OPCODE_CREATE_CONNECTION: u16 = 0x0405;
 const OPCODE_AUTHENTICATION_REQUESTED: u16 = 0x0411;
 const OPCODE_SET_CONNECTION_ENCRYPTION: u16 = 0x0413;
+const MEDIA_STATS_LOG_INTERVAL: u64 = 100;
+
+/// Tracks whether the active ACL connection was initiated outbound by this host.
+#[derive(Debug, Default)]
+struct ActiveConnTracker {
+    pending_outbound: bool,
+    active: Option<(ConnHandle, bool)>,
+}
+
+impl ActiveConnTracker {
+    fn on_command_sent(&mut self, cmd: &HciCommand) {
+        if matches!(cmd, HciCommand::CreateConnection { .. }) {
+            self.pending_outbound = true;
+        }
+    }
+
+    fn on_command_status_error(&mut self, opcode: u16) {
+        if opcode == OPCODE_CREATE_CONNECTION {
+            self.pending_outbound = false;
+        }
+    }
+
+    fn on_connection_complete(&mut self, status: u8, handle: ConnHandle) {
+        let outbound = std::mem::take(&mut self.pending_outbound);
+        if status == 0x00 {
+            self.active = Some((ConnHandle::new(handle.raw()), outbound));
+        }
+    }
+
+    fn on_disconnect(&mut self, handle: ConnHandle) {
+        let norm = ConnHandle::new(handle.raw());
+        if matches!(self.active, Some((active_handle, _)) if active_handle == norm) {
+            self.active = None;
+        }
+    }
+
+    fn is_outbound(&self, handle: ConnHandle) -> bool {
+        let norm = ConnHandle::new(handle.raw());
+        matches!(self.active, Some((active_handle, true)) if active_handle == norm)
+    }
+}
+
+fn handle_auth_complete_event(
+    status: u8,
+    handle: ConnHandle,
+    auth: &mut AuthCoordinator,
+    l2cap: &mut L2capManager,
+) -> (Option<HciCommand>, Vec<L2capAction>) {
+    let auth_cmd = auth.on_authentication_complete(status, handle, l2cap.is_encrypted(handle));
+    let mut l2cap_actions = Vec::new();
+    if status != 0x00 && !l2cap.is_encrypted(handle) {
+        l2cap_actions.extend(l2cap.on_encryption_change(handle, status, false));
+    }
+    (auth_cmd, l2cap_actions)
+}
+
+fn format_sbc_config(config: SbcCodecInfo) -> String {
+    let freq = match config.frequency_mask {
+        0x08 => "16kHz",
+        0x04 => "32kHz",
+        0x02 => "44.1kHz",
+        0x01 => "48kHz",
+        _ => "unknownHz",
+    };
+    let ch = match config.channel_mode_mask {
+        0x08 => "Mono",
+        0x04 => "DualChannel",
+        0x02 => "Stereo",
+        0x01 => "JointStereo",
+        _ => "unknownCh",
+    };
+    let blocks = match config.block_len_mask {
+        0x08 => "4blk",
+        0x04 => "8blk",
+        0x02 => "12blk",
+        0x01 => "16blk",
+        _ => "unknownBlk",
+    };
+    let subbands = match config.subbands_mask {
+        0x02 => "4sb",
+        0x01 => "8sb",
+        _ => "unknownSb",
+    };
+    let alloc = match config.allocation_mask {
+        0x02 => "SNR",
+        0x01 => "Loudness",
+        _ => "unknownAlloc",
+    };
+    format!(
+        "{freq} {ch} {blocks} {subbands} {alloc} bp={}..{}",
+        config.min_bitpool, config.max_bitpool
+    )
+}
+
+fn rotated_wav_path(base: &Path, format: AudioFormat, segment_index: u32) -> PathBuf {
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("recording");
+    let ext = base
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("wav");
+    let filename = format!(
+        "{stem}-{}hz-{}ch-{segment_index}.{ext}",
+        format.sample_rate, format.channels
+    );
+    match base.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(filename),
+        _ => PathBuf::from(filename),
+    }
+}
+
+struct MediaRecorder {
+    decoder: SbcStreamDecoder,
+    base_wav_path: Option<PathBuf>,
+    writer: Option<WavWriter>,
+    current_format: Option<AudioFormat>,
+    segment_index: u32,
+    packets_received: u64,
+    packets_since_log: u64,
+    parse_errors: u64,
+    decode_errors: u64,
+    writer_failed: bool,
+    pcm_buf: Vec<i16>,
+}
+
+impl MediaRecorder {
+    fn new(base_wav_path: Option<PathBuf>) -> Self {
+        Self {
+            decoder: SbcStreamDecoder::new(),
+            base_wav_path,
+            writer: None,
+            current_format: None,
+            segment_index: 0,
+            packets_received: 0,
+            packets_since_log: 0,
+            parse_errors: 0,
+            decode_errors: 0,
+            writer_failed: false,
+            pcm_buf: Vec::new(),
+        }
+    }
+
+    fn set_wav_path(&mut self, path: Option<PathBuf>) {
+        self.finalize_writer();
+        self.base_wav_path = path;
+        self.current_format = None;
+        self.segment_index = 0;
+        self.writer_failed = false;
+    }
+
+    fn active_wav_path(&self) -> Option<&Path> {
+        self.writer
+            .as_ref()
+            .map(WavWriter::path)
+            .or(self.base_wav_path.as_deref())
+    }
+
+    fn stats(&self) -> DecodeStats {
+        self.decoder.stats()
+    }
+
+    fn ensure_writer(&mut self, format: AudioFormat) {
+        if self.base_wav_path.is_none() {
+            return;
+        }
+        if self.current_format == Some(format) && (self.writer.is_some() || self.writer_failed) {
+            return;
+        }
+        if self.current_format != Some(format) {
+            self.finalize_writer();
+            self.writer_failed = false;
+            self.current_format = Some(format);
+        }
+        if self.writer_failed || self.writer.is_some() {
+            return;
+        }
+
+        let Some(base) = self.base_wav_path.as_deref() else {
+            return;
+        };
+        let target_path = if self.segment_index == 0 {
+            base.to_path_buf()
+        } else {
+            rotated_wav_path(base, format, self.segment_index)
+        };
+        self.segment_index = self.segment_index.saturating_add(1);
+
+        match WavWriter::create(&target_path, format) {
+            Ok(writer) => {
+                tracing::info!(
+                    path = %writer.path().display(),
+                    sample_rate = format.sample_rate,
+                    channels = format.channels,
+                    "opened WAV recording file"
+                );
+                self.writer = Some(writer);
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    path = %target_path.display(),
+                    "failed to create WAV recording file"
+                );
+                self.writer_failed = true;
+            }
+        }
+    }
+
+    fn finalize_writer(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            let path = writer.path().to_path_buf();
+            let format = writer.format();
+            match writer.finalize() {
+                Ok(samples) => {
+                    tracing::info!(
+                        path = %path.display(),
+                        sample_rate = format.sample_rate,
+                        channels = format.channels,
+                        samples,
+                        "finalized WAV recording file"
+                    );
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        path = %path.display(),
+                        "failed to finalize WAV recording file"
+                    );
+                }
+            }
+        }
+    }
+
+    fn on_media_packet(&mut self, payload: &[u8]) {
+        self.packets_received = self.packets_received.saturating_add(1);
+        self.packets_since_log = self.packets_since_log.saturating_add(1);
+
+        let packet = match parse_a2dp_sbc_packet(payload) {
+            Ok(packet) => packet,
+            Err(err) => {
+                self.parse_errors = self.parse_errors.saturating_add(1);
+                self.decoder.record_drop(1);
+                tracing::warn!(error = %err, len = payload.len(), "failed to parse RTP/SBC media packet");
+                self.maybe_log_stats();
+                return;
+            }
+        };
+
+        for frame in packet.frames {
+            self.pcm_buf.clear();
+            match self.decoder.decode_frame(frame, &mut self.pcm_buf) {
+                Ok(format) => {
+                    if self.base_wav_path.is_some() {
+                        self.ensure_writer(format);
+                        if let Some(writer) = self.writer.as_mut() {
+                            if let Err(err) = writer.write_samples(&self.pcm_buf) {
+                                let path = writer.path().to_path_buf();
+                                tracing::error!(
+                                    error = %err,
+                                    path = %path.display(),
+                                    "failed to write PCM samples to WAV; closing file"
+                                );
+                                self.finalize_writer();
+                                self.writer_failed = true;
+                            }
+                        }
+                    } else {
+                        self.current_format = Some(format);
+                    }
+                }
+                Err(err) => {
+                    self.decode_errors = self.decode_errors.saturating_add(1);
+                    tracing::warn!(error = %err, len = frame.len(), "failed to decode SBC frame");
+                }
+            }
+        }
+
+        self.maybe_log_stats();
+    }
+
+    fn maybe_log_stats(&mut self) {
+        if self.packets_since_log >= MEDIA_STATS_LOG_INTERVAL {
+            self.packets_since_log = 0;
+            let stats = self.decoder.stats();
+            let format = match self.current_format {
+                Some(fmt) => format!("{}Hz/{}ch", fmt.sample_rate, fmt.channels),
+                None => "none".to_owned(),
+            };
+            let wav_path = self
+                .active_wav_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none".to_owned());
+            tracing::info!(
+                packets = self.packets_received,
+                frames_decoded = stats.frames_decoded,
+                frames_dropped = stats.frames_dropped,
+                samples_produced = stats.samples_produced,
+                parse_errors = self.parse_errors,
+                decode_errors = self.decode_errors,
+                format = %format,
+                wav_path = %wav_path,
+                "AVDTP media stats"
+            );
+        }
+    }
+
+    fn on_stream_stopped(&mut self) {
+        self.decoder.reset();
+        self.finalize_writer();
+        self.current_format = None;
+        self.packets_since_log = 0;
+        self.writer_failed = false;
+    }
+
+    fn finish(&mut self) {
+        self.on_stream_stopped();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct CliArgs {
+    wav_path: Option<PathBuf>,
+}
+
+fn parse_args<I, S>(args: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut iter = args.into_iter().map(Into::into);
+    let mut wav_path = None;
+
+    while let Some(arg) = iter.next() {
+        if arg == "--wav" {
+            let path = iter
+                .next()
+                .ok_or_else(|| "missing path argument after --wav".to_owned())?;
+            if path.is_empty() {
+                return Err("WAV path after --wav must not be empty".to_owned());
+            }
+            if wav_path.is_some() {
+                return Err("--wav specified more than once".to_owned());
+            }
+            wav_path = Some(PathBuf::from(path));
+        } else if let Some(path) = arg.strip_prefix("--wav=") {
+            if path.is_empty() {
+                return Err("WAV path in --wav=<path> must not be empty".to_owned());
+            }
+            if wav_path.is_some() {
+                return Err("--wav specified more than once".to_owned());
+            }
+            wav_path = Some(PathBuf::from(path));
+        } else {
+            return Err(format!(
+                "unknown argument: `{arg}` (supported: --wav <path>)"
+            ));
+        }
+    }
+
+    Ok(CliArgs { wav_path })
+}
 
 /// Tracks in-flight link authentication/encryption so `L2capAction::RequestEncryption`
 /// deduplicates against outbound `PairingManager` auth and triggers `SetConnectionEncryption`
@@ -114,6 +485,7 @@ impl AuthCoordinator {
     }
 }
 
+#[cfg(test)]
 fn format_hex_prefix(bytes: &[u8], max_bytes: usize) -> String {
     bytes
         .iter()
@@ -161,6 +533,8 @@ enum CliCommand {
     Cancel,
     Connect,
     Forget(Option<BdAddr>),
+    WavStart(PathBuf),
+    WavStop,
     Status,
     Help,
     Quit,
@@ -206,11 +580,16 @@ fn parse_cli_command(line: &str) -> Result<Option<CliCommand>, String> {
                 .map(|addr| Some(CliCommand::Forget(Some(addr))))
                 .map_err(|err| format!("{err}")),
         },
+        "wav" => match arg {
+            None => Err("usage: wav <path> | wav stop".to_owned()),
+            Some(s) if s.eq_ignore_ascii_case("stop") => Ok(Some(CliCommand::WavStop)),
+            Some(path) => Ok(Some(CliCommand::WavStart(PathBuf::from(path)))),
+        },
         "pair" | "cancel" | "connect" | "status" | "help" | "?" | "quit" | "exit" => {
             Err(format!("command `{verb}` does not take arguments"))
         }
         _ => Err(format!(
-            "unknown command: `{trimmed}` (try: pair, cancel, connect, forget [BD_ADDR], status, help, quit)"
+            "unknown command: `{trimmed}` (try: pair, cancel, connect, forget [BD_ADDR], wav <path|stop>, status, help, quit)"
         )),
     }
 }
@@ -547,123 +926,258 @@ fn drain_acl_tx(acl_tx: &mut AclTxQueue, usb: &UsbTransport) -> Flow {
     Flow::Continue
 }
 
+enum PendingAction {
+    L2cap(L2capAction),
+    Avdtp(AvdtpAction),
+}
+
 #[allow(clippy::too_many_arguments)]
-fn execute_l2cap_actions(
-    actions: Vec<L2capAction>,
-    l2cap: &L2capManager,
+fn process_actions(
+    initial_l2cap: Vec<L2capAction>,
+    initial_avdtp: Vec<AvdtpAction>,
+    l2cap: &mut L2capManager,
+    avdtp: &mut AvdtpManager,
     sdp: &SdpServer,
     pairing: &PairingManager,
     auth: &mut AuthCoordinator,
+    media_recorder: &mut MediaRecorder,
     acl_tx: &mut AclTxQueue,
     cmd_queue: &mut HciCmdQueue,
     usb: &UsbTransport,
+    now: u64,
 ) -> Flow {
-    for action in actions {
-        match action {
-            L2capAction::SendPdu { handle, pdu } => {
-                acl_tx.enqueue_l2cap_pdu(handle, &pdu);
-                if matches!(drain_acl_tx(acl_tx, usb), Flow::ExitClean) {
-                    return Flow::ExitClean;
-                }
-            }
-            L2capAction::RequestEncryption { handle } => {
-                if let Some(cmd) = auth.on_l2cap_request_encryption(handle, l2cap, pairing) {
-                    cmd_queue.enqueue(cmd);
-                    if matches!(drain_cmd_queue(cmd_queue, usb), Flow::ExitClean) {
-                        return Flow::ExitClean;
-                    }
-                }
-            }
-            L2capAction::ChannelOpened {
-                handle,
-                psm,
-                local_cid,
-                remote_cid,
-                peer_mtu,
-            } => {
-                tracing::info!(
-                    handle = format_args!("0x{:04X}", handle.raw()),
-                    psm = format_args!("0x{psm:04X}"),
-                    local_cid = format_args!("0x{local_cid:04X}"),
-                    remote_cid = format_args!("0x{remote_cid:04X}"),
-                    peer_mtu,
-                    "L2CAP channel opened"
-                );
-            }
-            L2capAction::ChannelData {
-                handle,
-                psm: PSM_SDP,
-                local_cid,
-                peer_mtu,
-                payload,
-            } => {
-                if handle_sdp_channel_data(l2cap, sdp, acl_tx, handle, local_cid, peer_mtu, &payload)
-                {
+    let mut queue = VecDeque::with_capacity(initial_l2cap.len() + initial_avdtp.len());
+    queue.extend(initial_l2cap.into_iter().map(PendingAction::L2cap));
+    queue.extend(initial_avdtp.into_iter().map(PendingAction::Avdtp));
+
+    while let Some(item) = queue.pop_front() {
+        match item {
+            PendingAction::L2cap(action) => match action {
+                L2capAction::SendPdu { handle, pdu } => {
+                    acl_tx.enqueue_l2cap_pdu(handle, &pdu);
                     if matches!(drain_acl_tx(acl_tx, usb), Flow::ExitClean) {
                         return Flow::ExitClean;
                     }
-                } else {
+                }
+                L2capAction::RequestEncryption { handle } => {
+                    if let Some(cmd) = auth.on_l2cap_request_encryption(handle, l2cap, pairing) {
+                        cmd_queue.enqueue(cmd);
+                        if matches!(drain_cmd_queue(cmd_queue, usb), Flow::ExitClean) {
+                            return Flow::ExitClean;
+                        }
+                    }
+                }
+                L2capAction::ChannelOpened {
+                    handle,
+                    psm,
+                    local_cid,
+                    remote_cid,
+                    peer_mtu,
+                } => {
+                    tracing::info!(
+                        handle = format_args!("0x{:04X}", handle.raw()),
+                        psm = format_args!("0x{psm:04X}"),
+                        local_cid = format_args!("0x{local_cid:04X}"),
+                        remote_cid = format_args!("0x{remote_cid:04X}"),
+                        peer_mtu,
+                        "L2CAP channel opened"
+                    );
+                    if psm == PSM_AVDTP {
+                        queue.extend(
+                            avdtp
+                                .on_channel_opened(handle, local_cid, now)
+                                .into_iter()
+                                .map(PendingAction::Avdtp),
+                        );
+                    }
+                }
+                L2capAction::ChannelOpenFailed {
+                    handle,
+                    psm,
+                    local_cid,
+                    result,
+                } => {
                     tracing::warn!(
                         handle = format_args!("0x{:04X}", handle.raw()),
+                        psm = format_args!("0x{psm:04X}"),
                         local_cid = format_args!("0x{local_cid:04X}"),
-                        "dropped SDP response: L2CAP channel no longer open"
+                        ?result,
+                        "L2CAP channel open failed"
+                    );
+                    if psm == PSM_AVDTP {
+                        queue.extend(
+                            avdtp
+                                .on_channel_open_failed(handle, local_cid)
+                                .into_iter()
+                                .map(PendingAction::Avdtp),
+                        );
+                    }
+                }
+                L2capAction::ChannelData {
+                    handle,
+                    psm: PSM_SDP,
+                    local_cid,
+                    peer_mtu,
+                    payload,
+                } => {
+                    if handle_sdp_channel_data(
+                        l2cap, sdp, acl_tx, handle, local_cid, peer_mtu, &payload,
+                    ) {
+                        if matches!(drain_acl_tx(acl_tx, usb), Flow::ExitClean) {
+                            return Flow::ExitClean;
+                        }
+                    } else {
+                        tracing::warn!(
+                            handle = format_args!("0x{:04X}", handle.raw()),
+                            local_cid = format_args!("0x{local_cid:04X}"),
+                            "dropped SDP response: L2CAP channel no longer open"
+                        );
+                    }
+                }
+                L2capAction::ChannelData {
+                    handle,
+                    psm: PSM_AVDTP,
+                    local_cid,
+                    payload,
+                    ..
+                } => {
+                    queue.extend(
+                        avdtp
+                            .on_channel_data(handle, local_cid, &payload)
+                            .into_iter()
+                            .map(PendingAction::Avdtp),
                     );
                 }
-            }
-            L2capAction::ChannelData {
-                handle,
-                psm: PSM_AVDTP,
-                local_cid,
-                payload,
-                ..
-            } => {
-                tracing::info!(
-                    handle = format_args!("0x{:04X}", handle.raw()),
-                    local_cid = format_args!("0x{local_cid:04X}"),
-                    len = payload.len(),
-                    hex_prefix = %format_hex_prefix(&payload, AVDTP_HEX_PREFIX_LEN),
-                    "AVDTP L2CAP payload received (full AVDTP deferred to M3)"
-                );
-            }
-            L2capAction::ChannelData {
-                handle,
-                psm,
-                local_cid,
-                payload,
-                ..
-            } => {
-                tracing::debug!(
-                    handle = format_args!("0x{:04X}", handle.raw()),
-                    psm = format_args!("0x{psm:04X}"),
-                    local_cid = format_args!("0x{local_cid:04X}"),
-                    len = payload.len(),
-                    "L2CAP payload received on unhandled PSM"
-                );
-            }
-            L2capAction::ChannelClosed {
-                handle,
-                psm,
-                local_cid,
-            } => {
-                tracing::info!(
-                    handle = format_args!("0x{:04X}", handle.raw()),
-                    psm = format_args!("0x{psm:04X}"),
-                    local_cid = format_args!("0x{local_cid:04X}"),
-                    "L2CAP channel closed"
-                );
-            }
-            L2capAction::StatusChanged(msg) => {
-                tracing::info!(status = %msg, "L2CAP status changed");
-            }
+                L2capAction::ChannelData {
+                    handle,
+                    psm,
+                    local_cid,
+                    payload,
+                    ..
+                } => {
+                    tracing::debug!(
+                        handle = format_args!("0x{:04X}", handle.raw()),
+                        psm = format_args!("0x{psm:04X}"),
+                        local_cid = format_args!("0x{local_cid:04X}"),
+                        len = payload.len(),
+                        "L2CAP payload received on unhandled PSM"
+                    );
+                }
+                L2capAction::ChannelClosed {
+                    handle,
+                    psm,
+                    local_cid,
+                } => {
+                    tracing::info!(
+                        handle = format_args!("0x{:04X}", handle.raw()),
+                        psm = format_args!("0x{psm:04X}"),
+                        local_cid = format_args!("0x{local_cid:04X}"),
+                        "L2CAP channel closed"
+                    );
+                    if psm == PSM_AVDTP {
+                        queue.extend(
+                            avdtp
+                                .on_channel_closed(handle, local_cid)
+                                .into_iter()
+                                .map(PendingAction::Avdtp),
+                        );
+                    }
+                }
+                L2capAction::StatusChanged(msg) => {
+                    tracing::info!(status = %msg, "L2CAP status changed");
+                }
+            },
+            PendingAction::Avdtp(action) => match action {
+                AvdtpAction::SendSignaling {
+                    handle,
+                    local_cid,
+                    payload,
+                } => {
+                    if let Some(wrapped) = l2cap.send_channel_data(handle, local_cid, &payload) {
+                        acl_tx.enqueue_l2cap_pdu(handle, &wrapped);
+                        if matches!(drain_acl_tx(acl_tx, usb), Flow::ExitClean) {
+                            return Flow::ExitClean;
+                        }
+                    } else {
+                        tracing::warn!(
+                            handle = format_args!("0x{:04X}", handle.raw()),
+                            local_cid = format_args!("0x{local_cid:04X}"),
+                            "dropped AVDTP signaling PDU: L2CAP channel no longer open"
+                        );
+                    }
+                }
+                AvdtpAction::OpenL2capChannel { handle, psm } => {
+                    tracing::info!(
+                        handle = format_args!("0x{:04X}", handle.raw()),
+                        psm = format_args!("0x{psm:04X}"),
+                        "AVDTP requesting outbound L2CAP channel"
+                    );
+                    queue.extend(
+                        l2cap
+                            .open_channel(handle, psm)
+                            .into_iter()
+                            .map(PendingAction::L2cap),
+                    );
+                }
+                AvdtpAction::CloseL2capChannel { handle, local_cid } => {
+                    tracing::info!(
+                        handle = format_args!("0x{:04X}", handle.raw()),
+                        local_cid = format_args!("0x{local_cid:04X}"),
+                        "AVDTP closing L2CAP channel"
+                    );
+                    queue.extend(
+                        l2cap
+                            .close_channel(handle, local_cid)
+                            .into_iter()
+                            .map(PendingAction::L2cap),
+                    );
+                }
+                AvdtpAction::StreamConfigured { handle, config } => {
+                    tracing::info!(
+                        handle = format_args!("0x{:04X}", handle.raw()),
+                        sbc = %format_sbc_config(config),
+                        "AVDTP stream configured"
+                    );
+                }
+                AvdtpAction::StreamStarted { handle, config } => {
+                    tracing::info!(
+                        handle = format_args!("0x{:04X}", handle.raw()),
+                        sbc = %format_sbc_config(config),
+                        "AVDTP stream started"
+                    );
+                }
+                AvdtpAction::StreamSuspended { handle } => {
+                    tracing::info!(
+                        handle = format_args!("0x{:04X}", handle.raw()),
+                        "AVDTP stream suspended"
+                    );
+                    media_recorder.on_stream_stopped();
+                }
+                AvdtpAction::StreamClosed { handle } => {
+                    tracing::info!(
+                        handle = format_args!("0x{:04X}", handle.raw()),
+                        "AVDTP stream closed"
+                    );
+                    media_recorder.on_stream_stopped();
+                }
+                AvdtpAction::MediaPacket { payload, .. } => {
+                    media_recorder.on_media_packet(&payload);
+                }
+                AvdtpAction::StatusChanged(msg) => {
+                    tracing::info!(status = %msg, "AVDTP status changed");
+                }
+            },
         }
     }
     Flow::Continue
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_actions(
     actions: Vec<PairingAction>,
     cmd_queue: &mut HciCmdQueue,
     auth: &mut AuthCoordinator,
+    active_conn: &mut ActiveConnTracker,
     usb: &UsbTransport,
     store: &DeviceStore,
     store_data: &mut StoreData,
@@ -672,6 +1186,7 @@ fn execute_actions(
         match &action {
             PairingAction::SendCommand(cmd) => {
                 auth.on_command_sent(cmd);
+                active_conn.on_command_sent(cmd);
                 cmd_queue.enqueue(cmd.clone());
                 if matches!(drain_cmd_queue(cmd_queue, usb), Flow::ExitClean) {
                     return Flow::ExitClean;
@@ -911,12 +1426,14 @@ fn log_hci_event(ev: &HciEvent) {
 
 fn log_help() {
     tracing::info!(
-        "commands: pair | cancel | connect | forget [BD_ADDR] | status | help | quit"
+        "commands: pair | cancel | connect | forget [BD_ADDR] | wav <path|stop> | status | help | quit"
     );
 }
 
 fn log_status(
     pairing: &PairingManager,
+    avdtp: &AvdtpManager,
+    media_recorder: &MediaRecorder,
     store_data: &StoreData,
     acl_tx: &AclTxQueue,
     cmd_queue: &HciCmdQueue,
@@ -927,6 +1444,21 @@ fn log_status(
         }
         None => "idle".to_owned(),
     };
+    let (avdtp_state, sbc_params) = match pairing.active_peer() {
+        Some((handle, _, _)) => (
+            format!("{:?}", avdtp.sep_state(handle)),
+            avdtp
+                .active_config(handle)
+                .map(format_sbc_config)
+                .unwrap_or_else(|| "none".to_owned()),
+        ),
+        None => ("Idle".to_owned(), "none".to_owned()),
+    };
+    let stats = media_recorder.stats();
+    let wav_path = media_recorder
+        .active_wav_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "none".to_owned());
     let known = pairing
         .known_devices()
         .iter()
@@ -935,6 +1467,11 @@ fn log_status(
     tracing::info!(
         pairing_open = pairing.is_pairing_open(),
         connection = %active,
+        avdtp_state = %avdtp_state,
+        sbc_params = %sbc_params,
+        frames_decoded = stats.frames_decoded,
+        frames_dropped = stats.frames_dropped,
+        wav_path = %wav_path,
         reconnect_suppressed = pairing.is_reconnect_suppressed(),
         last_connected = store_data.last_connected.as_deref().unwrap_or("none"),
         known_count = known.len(),
@@ -946,7 +1483,7 @@ fn log_status(
     );
 }
 
-fn run() -> Result<(), String> {
+fn run(args: CliArgs) -> Result<(), String> {
     let store_path = default_store_path().map_err(|err| format!("failed to locate store: {err}"))?;
     let store = DeviceStore::open(store_path);
     let mut store_data = store.load().map_err(|err| {
@@ -966,6 +1503,7 @@ fn run() -> Result<(), String> {
         path = %store.path().display(),
         known_devices = known_peers.len(),
         last_connected = last_connected.map(|a| a.to_colon_string()).as_deref().unwrap_or("none"),
+        wav_path = args.wav_path.as_ref().map(|p| p.display().to_string()).as_deref().unwrap_or("none"),
         "loaded paired device store"
     );
 
@@ -1004,8 +1542,11 @@ fn run() -> Result<(), String> {
     let mut acl_rx = AclRxReassembler::new();
     let mut cmd_queue = HciCmdQueue::new();
     let mut auth = AuthCoordinator::default();
+    let mut active_conn = ActiveConnTracker::default();
     let mut pairing = PairingManager::new(known_peers, last_connected);
     let mut l2cap = L2capManager::new();
+    let mut avdtp = AvdtpManager::new();
+    let mut media_recorder = MediaRecorder::new(args.wav_path);
     let sdp = SdpServer::default_a2dp_sink();
     let start = Instant::now();
 
@@ -1015,12 +1556,14 @@ fn run() -> Result<(), String> {
             initial_actions,
             &mut cmd_queue,
             &mut auth,
+            &mut active_conn,
             &usb,
             &store,
             &mut store_data,
         ),
         Flow::ExitClean
     ) {
+        media_recorder.finish();
         usb.shutdown(false);
         return Ok(());
     }
@@ -1028,13 +1571,15 @@ fn run() -> Result<(), String> {
     let stdin_rx = spawn_stdin_reader();
     log_help();
 
-    loop {
+    let graceful_shutdown = 'event_loop: loop {
         match usb.rx().recv_timeout(RX_POLL_TIMEOUT) {
             Ok(UsbRxPacket::Event(raw)) => match decode_event(&raw) {
                 Ok(ev) => {
                     log_hci_event(&ev);
                     cmd_queue.on_event(&ev);
+                    let now = now_ms(start);
                     let mut l2cap_actions = Vec::new();
+                    let mut avdtp_actions = Vec::new();
                     let mut auth_cmd = None;
                     match &ev {
                         HciEvent::NumberOfCompletedPackets { entries } => {
@@ -1042,28 +1587,31 @@ fn run() -> Result<(), String> {
                                 acl_tx.on_completed_packets(handle, count);
                             }
                             if matches!(drain_acl_tx(&mut acl_tx, &usb), Flow::ExitClean) {
-                                usb.shutdown(false);
-                                return Ok(());
+                                break 'event_loop false;
                             }
                         }
                         HciEvent::ConnectionComplete {
-                            status: 0x00,
+                            status,
                             handle,
-                            encryption_enabled: true,
+                            encryption_enabled,
                             ..
                         } => {
-                            l2cap_actions.extend(l2cap.on_encryption_change(*handle, 0x00, true));
+                            active_conn.on_connection_complete(*status, *handle);
+                            if *status == 0x00 && *encryption_enabled {
+                                l2cap_actions
+                                    .extend(l2cap.on_encryption_change(*handle, 0x00, true));
+                                avdtp.on_link_encrypted(
+                                    *handle,
+                                    active_conn.is_outbound(*handle),
+                                    now,
+                                );
+                            }
                         }
                         HciEvent::AuthenticationComplete { status, handle } => {
-                            auth_cmd = auth.on_authentication_complete(
-                                *status,
-                                *handle,
-                                l2cap.is_encrypted(*handle),
-                            );
-                            if *status != 0x00 {
-                                l2cap_actions
-                                    .extend(l2cap.on_encryption_change(*handle, *status, false));
-                            }
+                            let (cmd, actions) =
+                                handle_auth_complete_event(*status, *handle, &mut auth, &mut l2cap);
+                            auth_cmd = cmd;
+                            l2cap_actions.extend(actions);
                         }
                         HciEvent::EncryptionChange {
                             status,
@@ -1073,12 +1621,21 @@ fn run() -> Result<(), String> {
                             auth.on_encryption_change(*handle);
                             l2cap_actions
                                 .extend(l2cap.on_encryption_change(*handle, *status, *enabled));
+                            if *status == 0x00 && *enabled {
+                                avdtp.on_link_encrypted(
+                                    *handle,
+                                    active_conn.is_outbound(*handle),
+                                    now,
+                                );
+                            }
                         }
                         HciEvent::DisconnectionComplete {
                             status: 0x00,
                             handle,
                             ..
                         } => {
+                            active_conn.on_disconnect(*handle);
+                            avdtp_actions.extend(avdtp.on_disconnect(*handle));
                             l2cap_actions.extend(handle_acl_disconnect(
                                 *handle,
                                 &mut auth,
@@ -1086,26 +1643,28 @@ fn run() -> Result<(), String> {
                                 &mut acl_rx,
                                 &mut l2cap,
                             ));
+                            media_recorder.on_stream_stopped();
                         }
                         HciEvent::CommandStatus { status, opcode, .. } if *status != 0x00 => {
                             auth.on_command_status_error(*opcode);
+                            active_conn.on_command_status_error(*opcode);
                         }
                         _ => {}
                     }
-                    let actions = pairing.on_event(&ev, now_ms(start));
+                    let actions = pairing.on_event(&ev, now);
                     if matches!(
                         execute_actions(
                             actions,
                             &mut cmd_queue,
                             &mut auth,
+                            &mut active_conn,
                             &usb,
                             &store,
                             &mut store_data,
                         ),
                         Flow::ExitClean
                     ) {
-                        usb.shutdown(false);
-                        return Ok(());
+                        break 'event_loop false;
                     }
                     if let Some(cmd) = auth_cmd {
                         auth.on_command_sent(&cmd);
@@ -1113,21 +1672,24 @@ fn run() -> Result<(), String> {
                     }
                     if matches!(drain_cmd_queue(&mut cmd_queue, &usb), Flow::ExitClean)
                         || matches!(
-                            execute_l2cap_actions(
+                            process_actions(
                                 l2cap_actions,
-                                &l2cap,
+                                avdtp_actions,
+                                &mut l2cap,
+                                &mut avdtp,
                                 &sdp,
                                 &pairing,
                                 &mut auth,
+                                &mut media_recorder,
                                 &mut acl_tx,
                                 &mut cmd_queue,
                                 &usb,
+                                now,
                             ),
                             Flow::ExitClean
                         )
                     {
-                        usb.shutdown(false);
-                        return Ok(());
+                        break 'event_loop false;
                     }
                 }
                 Err(err) => {
@@ -1136,22 +1698,26 @@ fn run() -> Result<(), String> {
             },
             Ok(UsbRxPacket::Acl(raw)) => match acl_rx.push_acl_frame(&raw) {
                 Ok(Some(pdu)) => {
-                    let l2cap_actions = l2cap.on_acl_pdu(&pdu, now_ms(start));
+                    let now = now_ms(start);
+                    let l2cap_actions = l2cap.on_acl_pdu(&pdu, now);
                     if matches!(
-                        execute_l2cap_actions(
+                        process_actions(
                             l2cap_actions,
-                            &l2cap,
+                            Vec::new(),
+                            &mut l2cap,
+                            &mut avdtp,
                             &sdp,
                             &pairing,
                             &mut auth,
+                            &mut media_recorder,
                             &mut acl_tx,
                             &mut cmd_queue,
                             &usb,
+                            now,
                         ),
                         Flow::ExitClean
                     ) {
-                        usb.shutdown(false);
-                        return Ok(());
+                        break 'event_loop false;
                     }
                 }
                 Ok(None) => {}
@@ -1161,14 +1727,12 @@ fn run() -> Result<(), String> {
             },
             Ok(UsbRxPacket::Disconnected(msg)) => {
                 tracing::warn!(reason = %msg, "USB dongle disconnected; exiting cleanly");
-                usb.shutdown(false);
-                return Ok(());
+                break 'event_loop false;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 tracing::warn!("USB receiver channel closed; exiting cleanly");
-                usb.shutdown(false);
-                return Ok(());
+                break 'event_loop false;
             }
         }
 
@@ -1176,8 +1740,7 @@ fn run() -> Result<(), String> {
             match input {
                 StdinEvent::Eof => {
                     tracing::info!("stdin EOF received; shutting down");
-                    usb.shutdown(true);
-                    return Ok(());
+                    break 'event_loop true;
                 }
                 StdinEvent::Line(line) => match parse_cli_command(&line) {
                     Ok(None) => {}
@@ -1194,14 +1757,14 @@ fn run() -> Result<(), String> {
                                     actions,
                                     &mut cmd_queue,
                                     &mut auth,
+                                    &mut active_conn,
                                     &usb,
                                     &store,
                                     &mut store_data,
                                 ),
                                 Flow::ExitClean
                             ) {
-                                usb.shutdown(false);
-                                return Ok(());
+                                break 'event_loop false;
                             }
                         }
                     }
@@ -1214,14 +1777,14 @@ fn run() -> Result<(), String> {
                                 actions,
                                 &mut cmd_queue,
                                 &mut auth,
+                                &mut active_conn,
                                 &usb,
                                 &store,
                                 &mut store_data,
                             ),
                             Flow::ExitClean
                         ) {
-                            usb.shutdown(false);
-                            return Ok(());
+                            break 'event_loop false;
                         }
                     }
                     Ok(Some(CliCommand::Connect)) => {
@@ -1242,14 +1805,14 @@ fn run() -> Result<(), String> {
                                     actions,
                                     &mut cmd_queue,
                                     &mut auth,
+                                    &mut active_conn,
                                     &usb,
                                     &store,
                                     &mut store_data,
                                 ),
                                 Flow::ExitClean
                             ) {
-                                usb.shutdown(false);
-                                return Ok(());
+                                break 'event_loop false;
                             }
                         }
                     }
@@ -1262,29 +1825,43 @@ fn run() -> Result<(), String> {
                                         actions,
                                         &mut cmd_queue,
                                         &mut auth,
+                                        &mut active_conn,
                                         &usb,
                                         &store,
                                         &mut store_data,
                                     ),
                                     Flow::ExitClean
                                 ) {
-                                    usb.shutdown(false);
-                                    return Ok(());
+                                    break 'event_loop false;
                                 }
                             }
                             Err(msg) => tracing::info!("{msg}"),
                         }
                     }
+                    Ok(Some(CliCommand::WavStart(path))) => {
+                        tracing::info!(path = %path.display(), "WAV recording target set");
+                        media_recorder.set_wav_path(Some(path));
+                    }
+                    Ok(Some(CliCommand::WavStop)) => {
+                        tracing::info!("WAV recording stopped");
+                        media_recorder.set_wav_path(None);
+                    }
                     Ok(Some(CliCommand::Status)) => {
-                        log_status(&pairing, &store_data, &acl_tx, &cmd_queue);
+                        log_status(
+                            &pairing,
+                            &avdtp,
+                            &media_recorder,
+                            &store_data,
+                            &acl_tx,
+                            &cmd_queue,
+                        );
                     }
                     Ok(Some(CliCommand::Help)) => {
                         log_help();
                     }
                     Ok(Some(CliCommand::Quit)) => {
                         tracing::info!("quit requested; shutting down");
-                        usb.shutdown(true);
-                        return Ok(());
+                        break 'event_loop true;
                     }
                     Err(msg) => {
                         tracing::warn!("{msg}");
@@ -1296,40 +1873,57 @@ fn run() -> Result<(), String> {
         let tick_now = now_ms(start);
         let tick_actions = pairing.tick(tick_now);
         let l2cap_tick = l2cap.tick(tick_now);
+        let avdtp_tick = avdtp.tick(tick_now);
         if matches!(
             execute_actions(
                 tick_actions,
                 &mut cmd_queue,
                 &mut auth,
+                &mut active_conn,
                 &usb,
                 &store,
                 &mut store_data,
             ),
             Flow::ExitClean
         ) || matches!(
-            execute_l2cap_actions(
+            process_actions(
                 l2cap_tick,
-                &l2cap,
+                avdtp_tick,
+                &mut l2cap,
+                &mut avdtp,
                 &sdp,
                 &pairing,
                 &mut auth,
+                &mut media_recorder,
                 &mut acl_tx,
                 &mut cmd_queue,
                 &usb,
+                tick_now,
             ),
             Flow::ExitClean
         ) {
-            usb.shutdown(false);
-            return Ok(());
+            break 'event_loop false;
         }
-    }
+    };
+
+    media_recorder.finish();
+    usb.shutdown(graceful_shutdown);
+    Ok(())
 }
 
 fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    match run() {
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(args) => args,
+        Err(err) => {
+            tracing::error!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!("{err}");
@@ -1960,5 +2554,329 @@ mod tests {
             auth.on_l2cap_request_encryption(handle, &l2cap, &pairing),
             Some(HciCommand::AuthenticationRequested(handle))
         );
+    }
+
+    fn sbc_crc8(bytes: &[u8], trailing_bits: usize) -> u8 {
+        let mut crc = 0x0Fu8;
+        for &b in bytes {
+            for bit in (0..8).rev() {
+                let data_bit = (b >> bit) & 1;
+                let msb = (crc >> 7) & 1;
+                crc <<= 1;
+                if (msb ^ data_bit) != 0 {
+                    crc ^= 0x1D;
+                }
+            }
+        }
+        // Trailing zero bits (used for scale factor nibbles).
+        for _ in 0..trailing_bits {
+            let msb = (crc >> 7) & 1;
+            crc <<= 1;
+            if msb != 0 {
+                crc ^= 0x1D;
+            }
+        }
+        crc
+    }
+
+    /// Builds a valid silent SBC frame (16 blocks, 8 subbands, Loudness) for unit tests.
+    fn make_silent_sbc_frame(freq_bits: u8, channel_mode_bits: u8, bitpool: u8) -> Vec<u8> {
+        // settings: freq(2) | blocks=11(16) | ch_mode(2) | alloc=0(Loudness) | subbands=1(8)
+        let settings = (freq_bits << 6) | (0x03 << 4) | (channel_mode_bits << 2) | 0x01;
+        let subbands = 8usize;
+        let blocks = 16usize;
+        let body_len = match channel_mode_bits {
+            0 => (4 * subbands) / 8 + (blocks * bitpool as usize).div_ceil(8),
+            1 => (4 * subbands * 2) / 8 + (blocks * 2 * bitpool as usize).div_ceil(8),
+            2 => (4 * subbands * 2) / 8 + (blocks * bitpool as usize).div_ceil(8),
+            3 => (4 * subbands * 2) / 8 + (subbands + blocks * bitpool as usize).div_ceil(8),
+            _ => unreachable!(),
+        };
+        let mut frame = vec![0u8; 4 + body_len];
+        frame[0] = 0x9C;
+        frame[1] = settings;
+        frame[2] = bitpool;
+        let crc_full_bytes = match channel_mode_bits {
+            0 => 4, // 8 * 4-bit scale factors
+            1 | 2 => 8,
+            3 => 9, // 8-bit join + 16 * 4-bit scale factors
+            _ => unreachable!(),
+        };
+        // For JointStereo, frame[4] is the join byte followed by 16 scale factor nibbles.
+        let mut crc_slice = Vec::with_capacity(2 + crc_full_bytes);
+        crc_slice.extend_from_slice(&frame[1..3]);
+        crc_slice.extend_from_slice(&frame[4..4 + crc_full_bytes]);
+        frame[3] = sbc_crc8(&crc_slice, 0);
+        frame
+    }
+
+    fn make_rtp_sbc_packet(seq: u16, frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut pkt = Vec::new();
+        // RFC 3550 fixed header: V=2, P=0, X=0, CC=0, M=0, PT=96
+        pkt.push(0x80);
+        pkt.push(96);
+        pkt.extend_from_slice(&seq.to_be_bytes());
+        pkt.extend_from_slice(&(u32::from(seq) * 128).to_be_bytes());
+        pkt.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+        // A2DP SBC media payload header: F=0, S=0, L=0, num_frames
+        pkt.push((frames.len() & 0x0F) as u8);
+        for f in frames {
+            pkt.extend_from_slice(f);
+        }
+        pkt
+    }
+
+    fn read_wav_header_info(path: &std::path::Path) -> (u32, u16, u32, usize) {
+        let bytes = std::fs::read(path).expect("read WAV file");
+        assert!(bytes.len() >= 44, "WAV shorter than 44-byte header");
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(&bytes[12..16], b"fmt ");
+        assert_eq!(&bytes[36..40], b"data");
+        let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let channels = u16::from_le_bytes(bytes[22..24].try_into().unwrap());
+        let sample_rate = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        let data_size = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+        assert_eq!(riff_size, 36 + data_size);
+        assert_eq!(bytes.len() - 44, data_size as usize);
+        (sample_rate, channels, data_size, bytes.len())
+    }
+
+    #[test]
+    fn parse_args_supports_optional_wav_flag_and_cli_wav_commands() {
+        assert_eq!(
+            parse_args(std::iter::empty::<&str>()),
+            Ok(CliArgs { wav_path: None })
+        );
+        assert_eq!(
+            parse_args(["--wav", "out.wav"]),
+            Ok(CliArgs {
+                wav_path: Some(std::path::PathBuf::from("out.wav")),
+            })
+        );
+        assert_eq!(
+            parse_args(["--wav=out.wav"]),
+            Ok(CliArgs {
+                wav_path: Some(std::path::PathBuf::from("out.wav")),
+            })
+        );
+        assert!(parse_args(["--wav"]).is_err());
+        assert!(parse_args(["--wav="]).is_err());
+        assert!(parse_args(["--wav", ""]).is_err());
+        assert!(parse_args(["--unknown"]).is_err());
+        assert!(parse_args(["positional"]).is_err());
+
+        assert_eq!(
+            parse_cli_command("wav rec.wav"),
+            Ok(Some(CliCommand::WavStart(std::path::PathBuf::from("rec.wav"))))
+        );
+        assert_eq!(
+            parse_cli_command("wav stop"),
+            Ok(Some(CliCommand::WavStop))
+        );
+        assert_eq!(
+            parse_cli_command("WAV STOP"),
+            Ok(Some(CliCommand::WavStop))
+        );
+        assert!(parse_cli_command("wav").is_err());
+        assert!(parse_cli_command("wav a b").is_err());
+    }
+
+    #[test]
+    fn auth_failure_does_not_clear_already_encrypted_l2cap() {
+        let handle = ConnHandle::new(0x0042);
+        let mut auth = AuthCoordinator::default();
+        let mut l2cap = L2capManager::new();
+
+        // Mark handle encrypted first.
+        assert!(l2cap.on_encryption_change(handle, 0x00, true).is_empty());
+        assert!(l2cap.is_encrypted(handle));
+
+        // A stray non-zero AuthenticationComplete must NOT drop encryption state.
+        let (cmd, actions) = handle_auth_complete_event(0x05, handle, &mut auth, &mut l2cap);
+        assert_eq!(cmd, None);
+        assert!(actions.is_empty());
+        assert!(l2cap.is_encrypted(handle));
+
+        // On an unencrypted handle, non-zero AuthenticationComplete still notifies L2CAP.
+        let unenc = ConnHandle::new(0x0043);
+        assert!(!l2cap.is_encrypted(unenc));
+        let (cmd2, _actions2) = handle_auth_complete_event(0x05, unenc, &mut auth, &mut l2cap);
+        assert_eq!(cmd2, None);
+        assert!(!l2cap.is_encrypted(unenc));
+    }
+
+    #[test]
+    fn avdtp_media_pipeline_decodes_to_wav_rotates_on_format_change_and_resets_on_suspend() {
+        use bt_core::avdtp::codec::{
+            CODEC_TYPE_SBC, MEDIA_TYPE_AUDIO, MessageType, SbcCodecInfo, ServiceCapability,
+            SignalId, SignalingMessage, encode_capabilities, encode_signaling,
+        };
+        use bt_core::avdtp::{AvdtpAction, AvdtpManager, LOCAL_SINK_SEID, SepState};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "bt-receiver-m3-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let base_wav = tmp_dir.join("out.wav");
+
+        let handle = ConnHandle::new(0x0042);
+        let sig_cid = 0x0040;
+        let media_cid = 0x0041;
+        let mut avdtp = AvdtpManager::new();
+        let mut recorder = MediaRecorder::new(Some(base_wav.clone()));
+
+        assert!(avdtp.on_channel_opened(handle, sig_cid, 0).is_empty());
+
+        // SetConfiguration: 44.1 kHz, JointStereo, 16 blocks, 8 subbands, Loudness, bp 2..53.
+        let cfg_44k = SbcCodecInfo {
+            frequency_mask: 0x02,
+            channel_mode_mask: 0x01,
+            block_len_mask: 0x01,
+            subbands_mask: 0x01,
+            allocation_mask: 0x01,
+            min_bitpool: 2,
+            max_bitpool: 53,
+        };
+        let mut set_cfg_params = vec![LOCAL_SINK_SEID << 2, 1 << 2];
+        set_cfg_params.extend_from_slice(&encode_capabilities(&[
+            ServiceCapability::MediaTransport,
+            ServiceCapability::MediaCodec {
+                media_type: MEDIA_TYPE_AUDIO,
+                codec_type: CODEC_TYPE_SBC,
+                info: cfg_44k.encode().to_vec(),
+            },
+        ]));
+        let _ = avdtp.on_channel_data(
+            handle,
+            sig_cid,
+            &encode_signaling(&SignalingMessage {
+                transaction_label: 1,
+                message_type: MessageType::Command,
+                signal_id: SignalId::SetConfiguration,
+                params: set_cfg_params,
+            }),
+        );
+        let _ = avdtp.on_channel_data(
+            handle,
+            sig_cid,
+            &encode_signaling(&SignalingMessage {
+                transaction_label: 2,
+                message_type: MessageType::Command,
+                signal_id: SignalId::Open,
+                params: vec![LOCAL_SINK_SEID << 2],
+            }),
+        );
+        assert!(avdtp.on_channel_opened(handle, media_cid, 10).is_empty());
+        let _ = avdtp.on_channel_data(
+            handle,
+            sig_cid,
+            &encode_signaling(&SignalingMessage {
+                transaction_label: 3,
+                message_type: MessageType::Command,
+                signal_id: SignalId::Start,
+                params: vec![LOCAL_SINK_SEID << 2],
+            }),
+        );
+        assert_eq!(avdtp.sep_state(handle), SepState::Streaming);
+
+        // Send synthetic RTP+SBC 44.1 kHz JointStereo packet through AVDTP -> MediaRecorder.
+        let pkt_44k = make_rtp_sbc_packet(1, &[make_silent_sbc_frame(0b10, 0b11, 35)]);
+        let actions_44k = avdtp.on_channel_data(handle, media_cid, &pkt_44k);
+        assert!(actions_44k
+            .iter()
+            .any(|a| matches!(a, AvdtpAction::MediaPacket { .. })));
+        for action in actions_44k {
+            if let AvdtpAction::MediaPacket { payload, .. } = action {
+                recorder.on_media_packet(&payload);
+            }
+        }
+        assert_eq!(recorder.stats().frames_decoded, 1);
+
+        // Suspend resets decoder and finalizes the first WAV file.
+        let suspend_actions = avdtp.on_channel_data(
+            handle,
+            sig_cid,
+            &encode_signaling(&SignalingMessage {
+                transaction_label: 4,
+                message_type: MessageType::Command,
+                signal_id: SignalId::Suspend,
+                params: vec![LOCAL_SINK_SEID << 2],
+            }),
+        );
+        assert!(suspend_actions
+            .iter()
+            .any(|a| matches!(a, AvdtpAction::StreamSuspended { .. })));
+        recorder.on_stream_stopped();
+        assert!(recorder.writer.is_none());
+
+        let (rate1, ch1, data1, _) = read_wav_header_info(&base_wav);
+        assert_eq!(rate1, 44_100);
+        assert_eq!(ch1, 2);
+        assert!(data1 > 0);
+
+        // Reconfigure to 48 kHz Stereo and Start again.
+        let cfg_48k = SbcCodecInfo {
+            frequency_mask: 0x01,
+            channel_mode_mask: 0x02,
+            block_len_mask: 0x01,
+            subbands_mask: 0x01,
+            allocation_mask: 0x01,
+            min_bitpool: 2,
+            max_bitpool: 51,
+        };
+        let mut reconf_params = vec![LOCAL_SINK_SEID << 2];
+        reconf_params.extend_from_slice(&encode_capabilities(&[ServiceCapability::MediaCodec {
+            media_type: MEDIA_TYPE_AUDIO,
+            codec_type: CODEC_TYPE_SBC,
+            info: cfg_48k.encode().to_vec(),
+        }]));
+        let _ = avdtp.on_channel_data(
+            handle,
+            sig_cid,
+            &encode_signaling(&SignalingMessage {
+                transaction_label: 5,
+                message_type: MessageType::Command,
+                signal_id: SignalId::Reconfigure,
+                params: reconf_params,
+            }),
+        );
+        let _ = avdtp.on_channel_data(
+            handle,
+            sig_cid,
+            &encode_signaling(&SignalingMessage {
+                transaction_label: 6,
+                message_type: MessageType::Command,
+                signal_id: SignalId::Start,
+                params: vec![LOCAL_SINK_SEID << 2],
+            }),
+        );
+
+        let pkt_48k = make_rtp_sbc_packet(2, &[make_silent_sbc_frame(0b11, 0b10, 35)]);
+        for action in avdtp.on_channel_data(handle, media_cid, &pkt_48k) {
+            if let AvdtpAction::MediaPacket { payload, .. } = action {
+                recorder.on_media_packet(&payload);
+            }
+        }
+        assert_eq!(recorder.stats().frames_decoded, 2);
+        recorder.finish();
+
+        let rotated_wav = tmp_dir.join("out-48000hz-2ch-1.wav");
+        assert!(rotated_wav.exists(), "rotated 48kHz WAV must exist");
+        let (rate2, ch2, data2, _) = read_wav_header_info(&rotated_wav);
+        assert_eq!(rate2, 48_000);
+        assert_eq!(ch2, 2);
+        assert!(data2 > 0);
+
+        // First WAV remains untouched at 44.1 kHz.
+        let (rate1_after, ch1_after, data1_after, _) = read_wav_header_info(&base_wav);
+        assert_eq!((rate1_after, ch1_after, data1_after), (44_100, 2, data1));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
