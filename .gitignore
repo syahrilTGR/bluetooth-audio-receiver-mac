@@ -12,3 +12,4 @@ target/
 # Output uji sementara (M3 WAV dump, log)
 *.wav
 *.log
+
