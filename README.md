@@ -1,8 +1,21 @@
-# BT Audio Receiver SYH
+<p align="center">
+  <img src="assets/app-icon.png" width="160" alt="BT Audio Receiver SYH icon">
+</p>
 
-A macOS menu bar app that turns your Mac into a Bluetooth A2DP audio
-sink: audio from your phone plays through the wired headset plugged
-into your Mac, mixed with your Mac's own audio.
+<h1 align="center">BT Audio Receiver SYH</h1>
+
+<p align="center">
+  <b>Your Mac as a Bluetooth A2DP sink.</b><br>
+  Phone audio through the wired headset plugged into your Mac,
+  mixed with your Mac's own audio.
+</p>
+
+<p align="center">
+  <a href="https://github.com/syahrilTGR/bluetooth-audio-receiver-mac/releases"><img src="https://img.shields.io/github/v/release/syahrilTGR/bluetooth-audio-receiver-mac" alt="Release"></a>
+  <img src="https://img.shields.io/badge/platform-macOS-black" alt="Platform: macOS">
+  <img src="https://img.shields.io/badge/language-Rust-orange" alt="Language: Rust">
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+</p>
 
 Built because macOS has no equivalent of Windows'
 `AudioPlaybackConnection` API — a Mac can be an A2DP *source*, never a
@@ -13,19 +26,12 @@ Bluetooth Classic stack in Rust.
 
 ## How it works
 
-```
-Phone ──A2DP/SBC──▶ USB dongle (CSR8510 clone)
-                        │ raw HCI over USB (nusb)
-                        ▼
-              Hand-written Classic stack
-              HCI · L2CAP · SDP · AVDTP · SSP pairing
-                        │ SBC decode (bt-classic-sbc)
-                        ▼
-              Adaptive jitter buffer (60–100 ms)
-              + PI drift control + resampler
-                        │ cpal / CoreAudio
-                        ▼
-              Default output (your wired headset)
+```mermaid
+flowchart TD
+    Phone["Phone"] -- "A2DP / SBC" --> Dongle["USB dongle<br/>(CSR8510 clone)"]
+    Dongle -- "raw HCI over USB (nusb)" --> Stack["Hand-written Classic stack<br/>HCI · L2CAP · SDP · AVDTP · SSP pairing"]
+    Stack -- "SBC decode (bt-classic-sbc)" --> Jitter["Adaptive jitter buffer (60–100 ms)<br/>+ PI drift control + resampler"]
+    Jitter -- "cpal / CoreAudio" --> Output["Default output<br/>(your wired headset)"]
 ```
 
 The dongle is hidden from `bluetoothd` by a codeless OpenCore kext
