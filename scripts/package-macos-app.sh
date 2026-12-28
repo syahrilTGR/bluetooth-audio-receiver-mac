@@ -1,5 +1,7 @@
 #!/bin/bash
-# Build the release binary and package ~/Applications/BT Audio Receiver SYH.app
+# Build the release binary and package /Applications/BT Audio Receiver SYH.app
+# (/Applications, not ~/Applications: Spotlight / the macOS 26 Apps launcher
+# largely ignore the home folder. Writable without sudo for admin users.)
 # (LSUIElement menu bar app, ad-hoc signed, no sudo).
 set -euo pipefail
 
@@ -7,7 +9,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_TARGET_DIR="$HOME/Library/Caches/bt-audio-receiver-target"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_DIR="$HOME/Applications/BT Audio Receiver SYH.app"
+APP_DIR="/Applications/BT Audio Receiver SYH.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -49,6 +51,8 @@ cat > "$INFO_PLIST" <<'PLIST'
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
@@ -62,5 +66,10 @@ PLIST
 plutil -lint "$INFO_PLIST"
 codesign --force --deep --sign - "$APP_DIR"
 codesign --verify --verbose=2 "$APP_DIR"
+
+# Register with LaunchServices + Spotlight so the Apps launcher finds it.
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+"$LSREGISTER" -f "$APP_DIR"
+mdimport "$APP_DIR" || true
 
 echo "Packaged: $APP_DIR"

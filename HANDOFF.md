@@ -119,7 +119,7 @@ formal belum ditulis dan belum disetujui. Usulan arsitektur Muse:
 - **Penyimpanan link key:** file di
   `~/Library/Application Support/<app>/`, permission 0600.
 - **Nama yang diiklankan ke HP:** belum diputuskan Syahril. Usulan
-  Muse: nama jelas seperti `Syahril Mac Receiver`. Class of Device
+  Muse: nama jelas seperti `BT Audio Receiver SYH` (nama final app + Bluetooth, ACC Syahril 28 Des 2026). Class of Device
   diset sebagai perangkat audio/loudspeaker + service Audio.
 
 Milestone yang diusulkan, tiap tahap bisa diverifikasi dengan HP:
@@ -178,7 +178,7 @@ M0–M5 selesai dan terverifikasi hardware dengan Redmi Note 14
   2 dtk), aplikasi menu bar `winit` + `tray-icon` (pairing mode 60 dtk,
   Hapus Perangkat Tersimpan, toggle Login Item LaunchAgent), mode
   `--cli`, dan packaging `scripts/package-macos-app.sh` →
-  `~/Applications/BT Audio Receiver SYH.app` (`LSUIElement`, ad-hoc
+  `/Applications/BT Audio Receiver SYH.app` (`LSUIElement`, ad-hoc
   signed). Log menu bar: `~/Library/Logs/local.syahril.bt-audio-receiver.log`.
 - Koeksistensi BT internal Intel vs CSR8510 selesai via kext codeless
   `contrib/CSR8510HideFromBT.kext` (terverifikasi, lihat

@@ -25,7 +25,7 @@ use bt_usb::{UsbError, UsbRxPacket, UsbTransport};
 use crate::media::{format_sbc_config, metrics_summary, MediaPipeline};
 use crate::supervisor::{DongleStatus, StoredDeviceSummary, SupervisorCommand, UiSnapshot};
 
-pub const LOCAL_NAME: &str = "Syahril Mac Receiver";
+pub const LOCAL_NAME: &str = "BT Audio Receiver SYH";
 const SUPPORTED_STORE_VERSION: u32 = 1;
 const RX_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);

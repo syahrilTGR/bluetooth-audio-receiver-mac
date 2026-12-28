@@ -26,8 +26,10 @@ pub fn default_plist_path() -> Result<PathBuf, String> {
 }
 
 pub fn default_app_executable_path() -> Result<PathBuf, String> {
-    Ok(home_dir()?
-        .join("Applications")
+    // /Applications, not ~/Applications: Spotlight / the macOS 26 Apps
+    // launcher largely ignore the home folder, so the bundle lives where
+    // the launcher looks. Writable without sudo for admin users.
+    Ok(PathBuf::from("/Applications")
         .join(APP_BUNDLE_NAME)
         .join("Contents/MacOS")
         .join(APP_EXECUTABLE_NAME))

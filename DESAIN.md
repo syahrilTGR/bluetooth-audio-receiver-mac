@@ -130,7 +130,7 @@ Urutan inisialisasi (bebas perintah terlarang klon CSR):
 2. `Read_Local_Version` (`0x1001`), `Read_BD_ADDR` (`0x1009`), `Read_Buffer_Size` (`0x1005`) — simpan `acl_mtu` (`679`) dan `acl_max_pkts` (`8`).
 3. `Set_Event_Mask` (`0x0c01`) — aktifkan event standar + SSP (`IO_Capability_Request`, `IO_Capability_Response`, `User_Confirmation_Request`, `Simple_Pairing_Complete`) + `Link_Key_Request`, `Link_Key_Notification`, `Encryption_Change`, `Connection_Request`, `Connection_Complete`, `Disconnection_Complete`, `Number_Of_Completed_Packets`.
 4. `Write_Simple_Pairing_Mode` (`0x0c56`, enable = `0x01`).
-5. `Write_Local_Name` (`0x0c13`) dan `Write_Extended_Inquiry_Response` (`0x0c52`, memuat Complete Local Name **`Syahril Mac Receiver`** + UUID Audio Sink `0x110B` agar HP langsung mengenali nama dan tipe audio saat scan).
+5. `Write_Local_Name` (`0x0c13`) dan `Write_Extended_Inquiry_Response` (`0x0c52`, memuat Complete Local Name **`BT Audio Receiver SYH`** + UUID Audio Sink `0x110B` agar HP langsung mengenali nama dan tipe audio saat scan).
 6. `Write_Class_of_Device` (`0x0c24`): `0x240414` (Service: Audio `0x200000` + Rendering `0x040000`; Major: Audio/Video `0x000400`; Minor: Loudspeaker `0x000014`).
 7. `Write_Scan_Enable` (`0x0c1a`): default **`0x02` (Page Scan only)** — dongle tersembunyi dari pencarian publik, tetapi HP yang sudah paired tetap dapat reconnect langsung.
 
@@ -220,7 +220,7 @@ Urutan inisialisasi (bebas perintah terlarang klon CSR):
 
 ### 5.8 Aplikasi Menu Bar & Packaging (M5)
 - Main thread menjalankan event loop `winit` + `tray-icon` (syarat macOS).
-- Packaging sebagai bundle `.app` dengan `LSUIElement = true` (tanpa ikon Dock), *ad-hoc signed*, dipasang di **`~/Applications/BT Audio Receiver SYH.app`** (volume APFS user-space, tanpa `sudo`, bukan di `/Volumes/Data Shared/` exFAT), dengan `CFBundleIdentifier = local.syahril.bt-audio-receiver`.
+- Packaging sebagai bundle `.app` dengan `LSUIElement = true` (tanpa ikon Dock), *ad-hoc signed*, dipasang di **`/Applications/BT Audio Receiver SYH.app`** (tanpa `sudo` untuk user admin, bukan di `/Volumes/Data Shared/` exFAT; dipindah dari `~/Applications` 28 Des 2026 karena Spotlight/Apps launcher macOS 26 mengabaikan folder home), dengan `CFBundleIdentifier = local.syahril.bt-audio-receiver`.
 - **Login Item (usulan agent):** jalankan otomatis saat login menggunakan plist user-space di `~/Library/LaunchAgents/local.syahril.bt-audio-receiver.plist` (lebih dapat diprediksi untuk bundle `.app` *ad-hoc signed* dibandingkan `SMAppService`) `[perilaku LaunchAgents & toggle in-app di macOS 26.7.3 belum terverifikasi — diuji di M5]`.
 - Secara desain akses USB via IOKit (`nusb`) tidak membutuhkan izin TCC Bluetooth, tetapi perilaku izin USB dan Login Item pada macOS 26.7.3 `[belum terverifikasi]` dan akan diuji pada M5.
 - Sketsa menu bar minimal:
@@ -245,7 +245,7 @@ Setiap milestone harus diverifikasi langsung dengan Redmi Note 14 (kecuali M0) s
 | Milestone | Scope yang Dibangun | Kriteria Verifikasi Konkret |
 |---|---|---|
 | **M0 — Probe HCI** *(SELESAI)* | `hci-probe/` dengan `nusb`: claim interface, HCI Reset, Read Local Version/BD_ADDR/Buffer Size/Features/Name/CoD. | Semua perintah dijawab status `0x00`; data hardware tercatat di `RISET.md`. |
-| **M1 — Inisialisasi & Pairing** | Transport USB + `hci` (sans-IO) + `pairing` (SSP `Just Works`) + `Create_Connection` aktif + `DeviceStore` (`0600`). | Dongle muncul sebagai `Syahril Mac Receiver` di Redmi Note 14 saat mode pairing dibuka; pairing berhasil & link key tersimpan di `~/Library/Application Support/local.syahril.bt-audio-receiver/devices.json` (`0600`); perangkat asing ditolak saat terkunci; reconnect pasif maupun aktif (`Create_Connection`) terenkripsi (`Encryption_Change` aktif), termasuk backoff & supresi saat diputus manual dari HP. |
+| **M1 — Inisialisasi & Pairing** | Transport USB + `hci` (sans-IO) + `pairing` (SSP `Just Works`) + `Create_Connection` aktif + `DeviceStore` (`0600`). | Dongle muncul sebagai `BT Audio Receiver SYH` di Redmi Note 14 saat mode pairing dibuka; pairing berhasil & link key tersimpan di `~/Library/Application Support/local.syahril.bt-audio-receiver/devices.json` (`0600`); perangkat asing ditolak saat terkunci; reconnect pasif maupun aktif (`Create_Connection`) terenkripsi (`Encryption_Change` aktif), termasuk backoff & supresi saat diputus manual dari HP. |
 | **M2 — L2CAP & SDP** | `l2cap` (Basic Mode + `Information Request`) + server `sdp` (record Audio Sink `0x110B`). | Query SDP dari HP berhasil mengembalikan record A2DP Sink v1.3 tanpa jeda timeout 5–10 detik. |
 | **M3 — AVDTP & Decode ke WAV** | `avdtp` acceptor (`GetAllCapabilities`, media channel) + fallback initiator minimal + parser RTP/SBC + crate decoder SBC terpilih. | HP mulai streaming audio; terverifikasi apakah Redmi Note 14 membuka AVDTP sendiri pasca `Create_Connection` atau memakai fallback initiator minimal; frame SBC diterima, di-decode, dan disimpan ke file WAV yang dapat diputar jernih tanpa distorsi. |
 | **M4 — Playback Real-Time** | SPSC ring buffer + jitter buffer adaptif + resampler/clock-drift + `cpal` + listener output default CoreAudio. | Audio HP bunyi bersamaan dengan audio Mac; suspend/resume (notifikasi & jeda scroll) dan cabut-colok headset kabel mulus; tidak drift/klik saat uji dengar 30+ menit; pengukuran latensi nyata tercatat. |
@@ -259,7 +259,7 @@ Setiap milestone harus diverifikasi langsung dengan Redmi Note 14 (kecuali M0) s
 Keempat keputusan produk berikut sudah dikunci oleh Syahril:
 
 1. **Nama perangkat Bluetooth, nama app, & bundle ID:**
-   - Bluetooth local name / EIR: **`Syahril Mac Receiver`**
+   - Bluetooth local name / EIR: **`BT Audio Receiver SYH`** (diganti dari `Syahril Mac Receiver` 28 Des 2026 atas ACC Syahril)
    - Nama app: **`BT Audio Receiver SYH.app`**
    - Bundle ID: **`local.syahril.bt-audio-receiver`**
    - Path `DeviceStore`: `~/Library/Application Support/local.syahril.bt-audio-receiver/devices.json`
@@ -280,7 +280,7 @@ Keempat keputusan produk berikut sudah dikunci oleh Syahril:
 - Kebijakan **single-device aktif** di v1 (tolak koneksi perangkat kedua dengan reason `0x0D` saat 1 perangkat aktif; skema `devices.json` tetap array dengan field top-level `last_connected`).
 - Menyertakan **resampler fraksional + kompensasi clock drift** dan **listener CoreAudio `kAudioHardwarePropertyDefaultOutputDevice`**.
 - Penyimpanan link key di `~/Library/Application Support/local.syahril.bt-audio-receiver/devices.json` (`0700` dir, `0600` file, tulis atomik).
-- Lokasi instalasi bundle `.app` di **`~/Applications/BT Audio Receiver SYH.app`** (APFS, tanpa `sudo`) dan mekanisme Login Item berbasis `~/Library/LaunchAgents/local.syahril.bt-audio-receiver.plist`.
+- Lokasi instalasi bundle `.app` di **`/Applications/BT Audio Receiver SYH.app`** (tanpa `sudo` untuk user admin) dan mekanisme Login Item berbasis `~/Library/LaunchAgents/local.syahril.bt-audio-receiver.plist`.
 - Deteksi endpoint USB dinamis + penerapan 5 quirk CSR8510 (`0x8891` / `0x22bb`).
 
 ### Diserahkan ke Builder (Implementation Plan)
