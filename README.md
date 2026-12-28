@@ -24,6 +24,10 @@ controller: a cheap CSR8510-clone USB dongle that macOS ignores,
 driven directly over raw HCI from userspace, with a hand-written
 Bluetooth Classic stack in Rust.
 
+<p align="center">
+  <img src="assets/menu.png" width="320" alt="Menu bar menu: locked status, connect now, open pairing mode, remove stored device, run at login, quit">
+</p>
+
 ## How it works
 
 ```mermaid
